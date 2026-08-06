@@ -1,0 +1,1056 @@
+# ManholeSafe
+
+A permit-to-work system for confined-space manhole entry. A supervisor opens a permit
+in the field by scanning a manhole's QR code, capturing GPS, and taking a live photo of
+the worker; the worker is texted a link and confirms their own safe exit by tapping it;
+an admin watches every open permit, every escalation, and every risk signal from a
+single live control room. Nothing about "is this permit safe" depends on someone
+remembering to check a spreadsheet — it is enforced by the server, on a fixed timer,
+whether anyone is watching or not.
+
+---
+
+## 🚀 Current Status
+
+**Core safety flow** — supervisor scans QR → captures GPS + live entry photo → worker
+texted → worker exits, supervisor logs it (photo optional at exit) → worker taps their
+own "I'm safe" link (their own GPS logged independently) → permit closes, payment
+unlocks. Two independent guardrails on top of the flow itself: a supervisor can't sign a
+worker in under the supervisor's own number, and one worker can't hold two open permits
+at once.
+
+**PPE detection** — local YOLO-World service, no cloud dependency, tuned for recall over
+precision (advisory only, never blocks). Checked independently at entry and exit; exit
+photo is optional, so a skipped exit check is recorded as "no photo taken," not a false
+negative.
+
+**Escalation, in three tiers** — L1 (supervisor) → L2 (nodal officer, same SMS moment as
+the worker's family, with a plain-language PPE summary and a Maps link to the manhole) →
+admin-resolvable. Each of L1/L2 carries its own single-use acknowledgement link, tracked
+separately from permit status (acknowledging is not resolving).
+
+**Per-work-order escalation timer** — a work order's own `estimated_end_time`, when set,
+now drives when its L1 escalation actually fires (estimated end + a configurable buffer)
+instead of every job sharing one global "overdue" threshold. Strictly optional: no
+estimate (or a nonsensical one) falls straight through to the existing global default,
+unchanged. L2 stays a fixed offset after L1, exactly as before. See
+[Per-work-order escalation timer](#per-work-order-escalation-timer).
+
+**Supervisor assignment is claim-based, not admin-selected.** An admin creating a work
+order no longer names a supervisor — the job goes out unclaimed, and any supervisor
+employed by the assigned contractor claims it simply by being first to scan its QR and
+open the permit (`WorkOrder.claimed_by_supervisor_id`, `claimed_at`). The claim is an
+atomic, race-safe database update: two supervisors scanning within moments of each other
+can never both succeed, and the loser gets a clear "already claimed" error, not a
+double-open. Once claimed, no other supervisor — including a colleague at the same
+contractor — can act on that work order's permit, at any step. See
+[Work order claim model](#work-order-claim-model).
+
+**Ward-based QR management** — the QR codes admin page groups manholes by ward with a
+numeric-aware sort, a ward filter + manhole-ID search, and windowed rendering so a ward
+with hundreds of manholes never renders all of them at once. Bulk label export respects
+the active ward filter (`?ward=`), so "print just this ward's labels" is a first-class
+action, not all-or-nothing.
+
+**Admin/Supervisor/Worker UX pass** — plain-language status badges with icons (never
+color alone), one-click filter reset, inline reasons on `unconfirmed`/`escalated` rows;
+larger tap targets and a persistent step indicator on the supervisor's one-handed,
+on-site flow; the worker's "I'm safe" button sized to dominate its page; inline
+field-level validation on the contractor's supervisor form.
+
+**SMS is mock by default.** `MOCK_SMS=true`/`SMS_PROVIDER=mock` in `.env` — switch to a
+real provider only for an actual rehearsal/demo, and switch back after. The Jest suite
+additionally forces mock mode itself (`tests/jest.setup.js`, wired via `jest.config.js`)
+regardless of `.env`, so running `npm test` can never hit a live SMS provider or spend
+real credits by accident — see [§8 SMS integration](#8-sms-integration).
+
+**PDF compliance export, escalation acknowledgement, and audit trail** — every permit
+exports as a printable PDF (GPS, PPE confidence, photos, SMS log, resolution). Manual
+admin resolution records who and when (`resolved_by_admin_id`, `resolved_at`), never
+anonymous.
+
+**Test coverage** — 41 backend tests across 9 Jest suites (state machine, PPE
+confidence semantics, entry/exit independence, resolve audit, safety-rule guards,
+per-work-order timer, work order claim model including a real concurrent-request race
+test) + 11 PPE golden-image pytest tests against the real local model.
+
+---
+
+## Quick Start
+
+```bash
+# Terminal 1: Backend (Express + Prisma + SQLite)
+cd backend
+npm install
+npx prisma db seed        # Restore 4 contractors, 6 supervisors, 17 manholes, 4 work orders
+npm run dev               # or: node server.js — listens :5000, warns if PPE service down
+
+# Terminal 2: PPE Service (FastAPI + YOLO-World)
+cd ppe-service
+./venv/Scripts/python.exe -m uvicorn main:app --port 8000    # :8000, ~12s startup (model load)
+
+# Terminal 3: Frontend (Vite React)
+cd frontend
+npm install
+npm run dev               # :3000, opens in browser
+
+# All three running? Log in as admin / password123 on http://localhost:3000
+# See the seeded work orders, tap "View more" for PPE/GPS detail, PDF export, escalation-ack indicators
+```
+
+**Test everything locally first:**
+```bash
+cd backend && npm test                                        # 42 passing (9 suites) — always mock SMS, regardless of .env
+cd ppe-service && ./venv/Scripts/python.exe -m pytest tests/ -v   # 11 passing
+```
+
+---
+
+## Contents
+
+1. [Architecture at a glance](#1-architecture-at-a-glance)
+2. [Tech stack](#2-tech-stack)
+3. [Data model](#3-data-model)
+4. [Core safety flow, step by step](#4-core-safety-flow-step-by-step)
+5. [Escalation state machine](#5-escalation-state-machine)
+6. [Security model](#6-security-model)
+7. [PPE detection (local YOLO-World service)](#7-ppe-detection-local-yolo-world-service)
+8. [SMS integration](#8-sms-integration)
+   - [8a. PDF compliance export](#8a-pdf-compliance-export)
+9. [API reference](#9-api-reference)
+10. [Frontend surfaces](#10-frontend-surfaces)
+11. [Running the project](#11-running-the-project)
+12. [Environment variables](#12-environment-variables)
+13. [Seeded demo accounts](#13-seeded-demo-accounts)
+14. [Known limitations / things left advisory on purpose](#14-known-limitations--things-left-advisory-on-purpose)
+
+---
+
+## 1. Architecture at a glance
+
+Three independent processes run side by side. None of them are a single point of
+failure for permit safety — the second and third are advisory inputs, not gates.
+
+```
+┌─────────────────────┐        ┌──────────────────────┐        ┌───────────────────────┐
+│   Frontend (Vite)    │  REST  │   Backend (Express)   │  REST  │  PPE service (FastAPI) │
+│   React + Router     │◄──────►│   Prisma + SQLite      │◄──────►│  YOLO-World, local-only │
+│   :3000              │        │   :5000                │        │  :8000                  │
+└─────────────────────┘        └───────────┬───────────┘        └───────────────────────┘
+                                             │
+                                             │ node-cron, every 10s
+                                             ▼
+                                  ┌────────────────────┐        ┌────────────────────┐
+                                  │  Escalation timer   │  SMS   │  Fast2SMS (or Mock)  │
+                                  │  job (timerJob.js)  │───────►│  provider             │
+                                  └────────────────────┘        └────────────────────┘
+```
+
+- **Frontend** — three logged-in surfaces (Admin, Supervisor, Contractor) plus one
+  public, unauthenticated surface (Worker confirmation page).
+- **Backend** — the only thing that ever writes to the database. Every authorization
+  decision (does this supervisor own this work order, does this QR match, has this
+  confirmation link already been used) happens here, never trusted from the client.
+- **PPE service** — a separate local Python process. The backend calls it over
+  `localhost` only; if it's not running, permit-opening still works, it just records
+  that the PPE check wasn't done.
+- **Escalation timer job** — runs inside the backend process itself, polling the
+  database on a fixed interval regardless of whether any browser tab is open.
+
+---
+
+## 2. Tech stack
+
+### Backend — `backend/`
+
+| Package | Role |
+|---|---|
+| `express` 5 | HTTP server / routing |
+| `@prisma/client` + `prisma` | ORM and migration tooling, against SQLite |
+| `jsonwebtoken` | Signs/verifies session tokens for admin, supervisor, contractor |
+| `bcryptjs` | Password hashing |
+| `multer` | Multipart file upload handling (entry/exit photos) |
+| `qrcode` | Generates the actual QR images for manhole labels |
+| `archiver` | Zips all manhole QR labels for bulk download |
+| `pdfkit` | Renders the per-permit compliance audit-trail PDF |
+| `node-cron` | Runs the escalation/timeout polling job every 10 seconds |
+| `joi` | Request body/query validation |
+| `express-rate-limit` | Rate limits login, public confirmation, and QR scan endpoints |
+| `winston` | Structured logging |
+| `cors`, `dotenv` | Cross-origin config, environment loading |
+| `jest`, `supertest` (dev) | Test suite |
+
+Node 24+, native `fetch`/`FormData`/`Blob` used directly (no polyfills) for the SMS and
+PPE service HTTP calls.
+
+### Frontend — `frontend/`
+
+| Package | Role |
+|---|---|
+| `react` 18 + `react-dom` | UI |
+| `react-router-dom` 6 | Client-side routing across all four surfaces |
+| `html5-qrcode` | In-browser camera QR scanning |
+| `vite` | Dev server + production bundler |
+
+Deliberately minimal beyond this — no CSS framework, no chart library (all charts are
+hand-rolled SVG/inline-style components under `components/charts/`), no state
+management library (plain `useState`/`useEffect`, data fetched per-page).
+
+**Design tokens** (`frontend/src/styles/tokens.css`) are the single source of truth for
+color across every page — every component reads CSS custom properties
+(`var(--surface-0)`, `var(--accent)`, etc.), never a hardcoded hex, so retheming the
+whole app is a one-file change. The current default palette: `#F3FBF1` (page) →
+`#D1E4D1` (hover/hairline) → `#98B4A6` (sequential mid-tone) → `#64868E` (brand accent —
+buttons, active nav, focus rings). Status colors (good/warning/serious/critical) and
+chart series are deliberately kept out of this palette and fixed separately — they're
+safety signals and data identity, not brand decoration, and shouldn't shift with a
+theme change. The previous all-dark palette is preserved as an opt-in
+`[data-theme='dark']` block in the same file, unused by default but ready if a toggle is
+added later.
+
+### PPE service — `ppe-service/`
+
+| Package | Role |
+|---|---|
+| `ultralytics` | Loads and runs the YOLO-World model |
+| `fastapi` + `uvicorn` | Thin HTTP wrapper exposing `/health` and `/detect` |
+| `python-multipart` | Parses the uploaded image file |
+
+Python 3.13, isolated in its own `venv/`. Runs entirely on-machine — the only network
+call it ever makes is the one-time model weight download on first start.
+
+---
+
+## 3. Data model
+
+Six tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
+
+- **Contractor** — a company doing the work. Has login credentials, a name, and an
+  optional sub-contractor name. Owns many supervisors and work orders.
+- **Manhole** — a physical entry point. Has a human-readable `qr_code_id` (e.g.
+  `MH-1102`, printed under the QR as a fallback label) and a separate, unguessable
+  `qr_token` (the value actually encoded inside the QR — see [Security model](#6-security-model)).
+  Also carries `lat`/`lng`, editable from the admin QR page.
+- **Supervisor** — field staff. Logs in by phone number (unique, doubles as the login
+  identifier) and password. Belongs to one contractor. Can be soft-deactivated
+  (`is_active`) without deleting history.
+- **Admin** — back-office/control-room user. Username + password only.
+- **WorkOrder** — a scheduled job: one manhole, one contractor, a scheduled time.
+  Status moves `pending → in_progress → completed`. Payment status (`pending → paid`)
+  flips automatically when the worker confirms their exit. `estimated_end_time` is
+  optional and, when set, now drives that job's own L1 escalation deadline instead of
+  the global default — see [Per-work-order escalation timer](#per-work-order-escalation-timer)
+  below. Supervisor assignment is claim-based, not set at creation — see
+  [Work order claim model](#work-order-claim-model) below for `supervisor_id` (legacy,
+  unused going forward) vs. `claimed_by_supervisor_id`/`claimed_at` (the real thing).
+- **PermitEntry** — the actual safety record, one-to-one with a WorkOrder. This is the
+  object everything else in the app is really about. Holds:
+  - Entry evidence: photo path, timestamp, GPS lat/lng
+  - Exit evidence: same, plus a worker safety-confirmation token
+  - PPE check results, recorded independently for entry and exit: `ppe_verified`
+    boolean, `ppe_max_confidence` float, and the raw detection JSON — plus the matching
+    `exit_ppe_*` trio
+  - GPS mismatch/missing flags, computed independently for entry and exit
+  - Manual-resolution audit trail: `admin_resolution_note`, `resolved_by_admin_id`
+    (FK → `Admin`), `resolved_at`
+  - Escalation acknowledgement: two independent token pairs,
+    `l1_ack_token`/`l1_ack_used`/`l1_acked_by`/`l1_acked_at` and the matching `l2_*`
+    set — see [Escalation acknowledgement](#escalation-acknowledgement) under Security model
+  - Status lifecycle: `in_progress → pending_confirmation → unconfirmed | escalated → closed`
+- **SmsLog** — one row per SMS actually attempted, with delivery status. Every
+  escalation and confirmation SMS is logged here — this table is also how the
+  escalation timer job knows what's already been sent, so it never double-sends.
+
+### Per-work-order escalation timer
+
+L1 (supervisor) escalation used to fire at a single global offset from `entry_time` —
+45 minutes in production, 2 minutes in demo mode — the same for every manhole
+regardless of how long the actual job was expected to take. `backend/src/config/timers.js`'s
+`getEffectiveL1Deadline(entryTime, estimatedEndTime)` is now the one place that decides
+the real deadline, and both `timerJob.js` (deciding whether to escalate) and
+`permitService.getPermitByWorkOrder` (exposing the deadline to the Admin detail view and
+the Supervisor countdown) call it, so neither can drift from the other:
+
+- If the work order has an `estimated_end_time`, L1 fires at `estimated_end_time` + a
+  buffer (15 min in production, overridable via `L1_BUFFER_MINUTES`; scaled down in demo
+  mode like every other timer here).
+- If it doesn't — or if the estimate would derive a deadline at or before `entry_time`
+  itself (a mistyped/stale estimate) — this falls straight through to the existing
+  global default, unchanged. `estimated_end_time` stays optional; there is no path where
+  omitting it is treated as an error or blocks anything.
+- L2 (nodal) escalation is unaffected: it stays a fixed offset after L1 actually fires,
+  exactly as before. Only L1's *timing* becomes work-order-specific.
+
+### Work order claim model
+
+Supersedes an earlier admin-selects-one-supervisor-at-creation design (and the
+per-permit `actual_supervisor_id` reassignment fallback that briefly followed it — both
+are gone from the schema now). This is a deliberate trade: it gives up
+pre-assignment accountability ("admin decided X would do this job") in exchange for
+matching how contractors actually staff jobs day to day — whoever's free and on-site
+takes it — and it required solving a real race condition, not just relaxing a
+foreign key.
+
+- **Creation**: `AdminWorkOrderCreate.jsx` no longer has a supervisor field. A work
+  order is created with `manhole_id`, `contractor_id`, `scheduled_time`, and optional
+  `estimated_end_time` only — `WorkOrder.claimed_by_supervisor_id` and `claimed_at`
+  start `null`. `WorkOrder.supervisor_id` still exists as a nullable legacy column
+  (old rows keep their historical value) but nothing writes to it anymore; every
+  authorization and display path uses `claimed_by_supervisor_id`.
+- **Claiming**: any supervisor employed by the work order's `contractor_id` is
+  eligible to claim it, and does so automatically the moment they successfully scan
+  its QR to open a permit (`permitService.authorizeManholeForWorkOrder`, called with
+  `allowClaim: true` only from `openPermit` — never from `exitPermit`, so exiting can't
+  have the side effect of claiming a job nobody opened). A supervisor from a
+  *different* contractor is rejected before the claim logic even runs — that boundary
+  is unchanged from before.
+- **The race condition, handled explicitly**: two supervisors from the same contractor
+  can scan within moments of each other. `workOrderService.attemptClaim` performs the
+  claim as a single atomic, conditional `UPDATE ... WHERE claimed_by_supervisor_id IS
+  NULL` (via Prisma's `updateMany`, checking `result.count`) — never a separate
+  read-then-write. Whichever request's UPDATE statement the database engine executes
+  first wins, unconditionally; the second one's WHERE clause matches zero rows and
+  `attemptClaim` returns `null`. The loser gets a specific "This job was just claimed
+  by another supervisor" error, not a generic failure and not a silent double-open —
+  covered directly in `tests/workOrderClaim.test.js` by firing two real concurrent
+  `openPermit` calls at the same work order and asserting exactly one succeeds.
+- **After claiming**: locked to that supervisor for the job's whole duration.
+  `authorizeManholeForWorkOrder` re-checks `claimed_by_supervisor_id` against the
+  caller on *every* action, not just the claim — a same-contractor colleague who lost
+  the race can never log that permit's exit either. No re-claiming or transferring a
+  claimed work order to a different supervisor in this pass; if the claiming
+  supervisor becomes unavailable mid-job, that's an explicit admin-override scenario
+  left as a follow-up, not something this handles.
+- **Display**: the Admin work-order list, permit detail view, and the Contractor's
+  read-only work-order list all show "Claimed by: [name] at [time]" once claimed, or
+  an explicit "Unclaimed — awaiting a supervisor" state otherwise — never a blank
+  field. The Supervisor's own "Today" list shows unclaimed jobs available at their
+  contractor alongside jobs they've already claimed, labeled "Claim & open permit"
+  vs. "Open permit" so it's clear which action a tap performs.
+- The self-number guard (a supervisor can't sign a worker in under their own number —
+  see [Core safety flow](#4-core-safety-flow-step-by-step)) checks whoever is actually
+  claiming/opening the permit, which is always the correct person to check against
+  under this model.
+
+---
+
+## 4. Core safety flow, step by step
+
+1. **Admin sets up the work.** Creates manholes (seeded, or added directly in the DB),
+   generates and prints a QR label per manhole (`AdminQrCodes.jsx`), calibrates each
+   manhole's real GPS coordinates once, and creates a work order for a manhole +
+   contractor at a scheduled time. No supervisor is named here — see
+   [Work order claim model](#work-order-claim-model): the job goes out unclaimed,
+   and any supervisor at that contractor claims it in step 2 below.
+
+2. **Supervisor opens the permit** (`SupervisorPermitFlow.jsx`, mode `open`), on their
+   phone, standing at the manhole:
+   - Scans the printed QR (camera) or pastes the scan link (manual fallback).
+   - The scan is a **pure identity lookup** — it tells the supervisor which manhole
+     this is, but authorizes nothing yet. Authorization (including the claim, if this
+     work order doesn't have one yet) happens on the actual open request below.
+   - GPS is captured immediately. If the supervisor scanned with the camera, a denied
+     or unavailable GPS reading is tolerated (flagged `location_missing`, permit still
+     opens). If the supervisor typed the code manually, GPS becomes **mandatory** —
+     manual entry has no camera-proximity signal at all, so GPS is the only remaining
+     evidence of physical presence, and the flow hard-blocks until it succeeds.
+   - A live photo is taken (camera stream + canvas snapshot, not a file picker — see
+     [Security model](#6-security-model) for why).
+   - Worker's phone number is entered.
+   - On submit, the backend re-runs the real authorization check (see below), runs the
+     PPE check against the photo, calculates GPS distance from the manhole's registered
+     coordinates, creates the `PermitEntry`, and texts the worker an entry
+     notification.
+
+3. **Worker does the confined-space work.** The permit is `in_progress`. The escalation
+   timer job is now watching this permit on every poll.
+
+4. **Supervisor logs the exit** (same flow, mode `exit`): scans the manhole again,
+   captures GPS, takes an exit photo. The backend generates a single-use,
+   cryptographically random confirmation token, sets a confirmation deadline, and texts
+   the worker a link: `<app>/confirm/<token>`. Permit status becomes
+   `pending_confirmation`.
+
+5. **Worker taps the link** on their own phone — no login required. They see a plain
+   fact block (which manhole, when they entered) and one button: "I'm Safe." Tapping it
+   closes the permit, timestamps the confirmation, and unlocks the work order's payment
+   status. The token can only be used once; a second tap (or a stale/expired link)
+   shows a clear "already confirmed" or "window closed" message instead of silently
+   failing.
+
+6. **If the worker doesn't tap in time**, the timer job flips the permit to
+   `unconfirmed` — visible to admins, resolvable manually, but not further escalated
+   (see [Escalation state machine](#5-escalation-state-machine) for why).
+
+7. **Admin watches all of this live** from the ledger (`AdminLedger.jsx`): every open
+   permit, live countdown timers, GPS/PPE risk badges, and four charts summarizing
+   status breakdown, GPS risk, close-time trend, and per-contractor risk — all computed
+   from data already in memory, no extra requests.
+
+---
+
+## 5. Escalation state machine
+
+Implemented in `backend/src/jobs/timerJob.js`, running on a `node-cron` schedule every
+**10 seconds** — deliberately smaller than the shortest configured timeout, so
+escalation detection doesn't drift far behind real time.
+
+Two timer profiles exist (`backend/src/config/timers.js`), switched by the `DEMO_MODE`
+env var:
+
+| | Demo mode | Production mode |
+|---|---|---|
+| L1 (supervisor alert) | 2 minutes | 45 minutes |
+| L2 (nodal escalation) | 1 minute after L1 | 10 minutes after L1 |
+| Worker confirmation window | 180 seconds | 1800 seconds (30 min) |
+
+On every tick, for every permit that's `in_progress`, `pending_confirmation`, or
+`unconfirmed`:
+
+- **`pending_confirmation`** → if the confirmation deadline has passed, status becomes
+  `unconfirmed`.
+- **`unconfirmed`** → deliberately **not** escalated further. The supervisor already
+  confirmed the worker was physically out (they scanned the exit themselves); what's
+  missing is only the worker's own independent SMS confirmation, which is judged
+  lower-severity than a permit with no supervisor sign-off at all. Stays visible to
+  admins, resolvable manually — it does not silently disappear, it just doesn't page
+  anyone further.
+- **`in_progress`** → the real escalation ladder:
+  - **Level 1** — if no supervisor-alert SMS has been sent yet, and the entry time is
+    older than the L1 window, text the supervisor who **claimed** the work order
+    (`WorkOrder.claimedBy` — see [Work order claim model](#work-order-claim-model)).
+    Status is unchanged at this point — it's a nudge, not yet a declared incident.
+  - **Level 2** — if a Level 1 SMS was sent but no nodal SMS yet, and it's been longer
+    than the L2 window since Level 1 fired, text the nodal officer (`NODAL_PHONE`, or
+    the claiming supervisor's own phone as a fallback) and set status to `escalated`.
+
+The job is idempotent by checking `SmsLog` for what's already been sent, not by
+tracking state anywhere else — so a server restart mid-cycle can't cause a duplicate or
+missed escalation SMS.
+
+> **A bug worth knowing about, since it shaped this design:** the Level 2 step used to
+> send the SMS and update the permit status inside one `prisma.$transaction`. A live SMS
+> provider call occasionally took longer than Prisma's 5-second interactive-transaction
+> timeout, which silently rolled back the status update — while the SMS itself, and its
+> `SmsLog` row (written on a separate connection), had already gone through. The permit
+> looked stuck `in_progress` forever even though the nodal officer had actually been
+> texted. Fixed by sending the SMS first and updating status after, outside any
+> transaction — nothing here needed atomicity in the first place, since idempotency
+> comes from `SmsLog`, not from the status field.
+
+---
+
+## 6. Security model
+
+### Authentication
+
+Three roles — `admin`, `supervisor`, `contractor` — each with their own login endpoint,
+sharing one JWT shape (`{ id, role }`) and one `auth(['role', ...])` middleware. Missing
+or invalid tokens return 401; a valid token for the wrong role returns 403. Login
+endpoints and the public worker-confirmation endpoint are both rate-limited
+(`express-rate-limit`) against brute-forcing.
+
+### QR token vs. QR code — "identify, don't authorize"
+
+Every manhole has **two** separate identifiers, and this split is the core of the
+system's anti-tampering design:
+
+- `qr_code_id` — a human-readable label (`MH-1102`), printed as text under the QR
+  purely so a damaged sticker is still identifiable by eye.
+- `qr_token` — a long, unguessable, server-generated value. **This is what's actually
+  encoded inside the QR code**, as a full URL (`<app>/scan/<qr_token>`) — never the
+  manhole's id or its human-readable label.
+
+Scanning a QR (`GET /api/scan/:qr_token`) is a **pure identity lookup**: unauthenticated,
+rate-limited, and tells you only "this token belongs to manhole X." It does not create a
+permit and does not check whether the scanning supervisor is allowed to act on it. A
+photographed or reused QR sticker is therefore harmless by itself — it identifies a
+manhole, nothing more.
+
+The real authorization only happens when a permit is actually opened or exited
+(`permitService.authorizeManholeForWorkOrder`), and runs three checks in this exact
+order:
+
+1. Does the scanned token resolve to a known manhole?
+2. Does the **logged-in** supervisor (from their JWT, never trusted from the request
+   body) own the work order being acted on?
+3. Does that manhole match the work order's actually-assigned manhole?
+
+A QR photo alone satisfies check 1. It grants nothing without also matching a specific
+supervisor's own active work order.
+
+### Worker confirmation tokens
+
+Generated at **exit** time (not entry), via `crypto.randomBytes(32).toString('hex')`,
+stored directly on the `PermitEntry` row rather than signed as a JWT — a `used` boolean
+column enforces genuine single-use, since a replayed or guessed token has nothing to
+decode, only a database row that already says "used." Tokens also expire on a fixed
+window (see the escalation table above).
+
+### Photo capture
+
+Entry and exit photos are taken via `getUserMedia()` + a canvas snapshot, not
+`<input type="file" capture="environment">`. The file-input `capture` hint is not
+reliably honored across mobile browsers — both iOS Safari and Android Chrome can still
+surface a gallery picker next to the camera option — so it doesn't actually guarantee a
+freshly taken photo. Opening the camera stream directly and rendering the frame
+ourselves removes the gallery path entirely.
+
+### Uploaded evidence
+
+`/uploads/*` (entry/exit photos) is served statically but gated behind
+`auth(['admin', 'supervisor'])` — it was previously reachable by anyone who guessed a
+filename, exposing worker photos and GPS-linked evidence with no auth at all.
+
+### Manual-resolution audit trail
+
+Manually resolving a stuck (`unconfirmed`/`escalated`) permit is the single most
+sensitive action in the system — it closes a permit on a human's say-so, overriding the
+safety state machine. So it records **who** (`resolved_by_admin_id`, a real FK to
+`Admin`), **when** (`resolved_at`), and **why** (`admin_resolution_note`, already
+required by validation). The admin id is taken from the caller's verified JWT in the
+controller, never from the request body, and all three are shown on the permit detail
+view. Previously only the note was persisted — the acting admin was passed into the
+service layer and silently dropped, which left the most auditable action in the app
+effectively anonymous.
+
+### Escalation acknowledgement
+
+Reuses `worker_confirm_token`'s exact architecture (cryptographically random,
+single-use, stored on the row, no login) for a second use case: recording that a human
+has actually seen an escalation SMS. When the Level 1 (supervisor) alert fires, the
+timer job generates an `l1_ack_token` and appends a tap-to-acknowledge link
+(`<app>/escalation-ack/l1/<token>`) to that same SMS; Level 2 (nodal) gets an
+independent `l2_ack_token` and link when it fires. Two separate tokens, not one reused
+across both, because a supervisor tapping the L1 link should never be able to silently
+satisfy an L2 alert nobody's actually seen.
+
+Tapping the link (`POST /api/public/escalation/:level/ack/:token`, public,
+rate-limited) sets `*_ack_used`, `*_acked_by` (a fixed label — `"Supervisor"` or
+`"Nodal officer"` — since there's no login on this link, "who" is only as specific as
+which token was used), and `*_acked_at`. It deliberately **never touches
+`PermitEntry.status`** — an acknowledged escalation is exactly as urgent as an
+unacknowledged one; this only tells an admin whether anyone is already on it, shown as
+a dot next to the status badge on the ledger row (red = sent, not acknowledged; green =
+acknowledged) and as a full row in the permit detail view. It does not block or replace
+the manual admin-resolve flow — acknowledging and resolving remain two fully
+independent actions on two independent sets of columns.
+
+### Advisory-only checks, by design
+
+GPS mismatch/missing and PPE-not-verified are both **recorded and surfaced, never
+blocking**. A worker who is physically present and needs to start or end confined-space
+work must be able to do so even if their phone's GPS is flaky or a local detection
+service happens to be down — the alternative (blocking a real safety action on an
+unreliable secondary signal) is worse than a false negative an admin can review later.
+
+---
+
+## 7. PPE detection (local YOLO-World service)
+
+`ppe-service/` is a small FastAPI service that checks the entry photo for visible PPE,
+running **entirely on the local machine** — not a hosted/cloud API.
+
+**Why local instead of a hosted API:** a per-call-billed cloud model is a live-demo
+failure mode twice over — API credits can run out mid-presentation, and it adds a hard
+dependency on venue wifi for one specific feature. Running the model locally removes
+both risks: once the model weights are cached (the only network call this service ever
+makes), it works completely offline.
+
+**Model:** `yolov8s-worldv2.pt` (YOLO-World small), loaded via the `ultralytics`
+library. YOLO-World is zero-shot / open-vocabulary — rather than fixed pretrained
+classes, it's given a list of text prompts at startup and detects anything matching
+them:
+
+```
+hard hat, helmet, vest, reflective vest, orange vest, gloves, boots
+```
+
+That list is edited directly in `ppe-service/main.py` (`PPE_CLASSES`) — no retraining
+needed to tune it.
+
+> **Prompt wording matters more than it looks.** These prompts started out as formal
+> safety terminology (`safety helmet`, `safety vest`, `high visibility vest`,
+> `safety gloves`, `safety boots`) and the service reported "not verified" on
+> essentially every photo. The cause wasn't the pipeline — it was the wording. YOLO-World
+> matches against its training-time phrase distribution, which skews toward short,
+> common language. Measured on the same construction photo: `safety vest` /
+> `high visibility vest` peaked around **5%** confidence, while `vest` /
+> `reflective vest` / `orange vest` scored **40–63%** on the identical pixels. Prefer
+> short, plain phrasing over formal safety terms when tuning this list.
+
+**Checked at entry *and* exit.** Both photos run through the same service call, into
+separate columns (`ppe_*` and `exit_ppe_*`). Keeping them separate rather than
+overwriting is the point: "wore PPE going in" and "still wore it coming out" are
+independent facts, and the admin UI badges them separately so a verified entry can't
+imply an exit that was never checked. The exit section and badge only render once an
+exit has actually been logged.
+
+**`ppe_max_confidence`** stores the highest single-detection confidence alongside the
+boolean, denormalized out of the JSON so it is sortable/filterable in SQL. The boolean
+alone flattens a marginal 16% hit and a clear 63% one into the same "verified"; the
+permit detail view shows the percentage and flags anything under 30% as low. It is
+`null` — not `0` — when the check failed or produced no detections, since "no score" and
+"scored zero" are different facts.
+
+**Confidence threshold:** default **0.15**, overridable via `PPE_CONFIDENCE_THRESHOLD`.
+This was lowered from 0.25, which was dropping real detections — on a photo of seven
+clearly hard-hatted workers, 0.25 kept only 2 of 7 hits. The current value deliberately
+favours **recall over precision**: PPE detection is advisory and never blocks a permit,
+so a missed real detection (a false "not verified" on a compliant worker) is treated as
+worse than an occasional weak false positive on unrelated gear, which an admin can see
+through by reading the per-class confidences on the permit detail view.
+
+**Endpoints:**
+- `GET /health` — confirms the service is up and lists the active detection classes.
+- `POST /detect` (multipart image upload) — runs inference, returns
+  `{ ppe_verified: bool, predictions: [{class, confidence}], model: "<weights file>" }`.
+  `ppe_verified` is true if any class was detected above the confidence threshold.
+
+**How the backend calls it:** `backend/src/services/ppeDetectionService.js` sends the
+entry photo to `PPE_SERVICE_URL` (default `http://localhost:8000`) with a 10-second
+timeout. On any failure — service not running, timeout, bad response — it logs a
+warning and returns `ppe_verified: false` with the error recorded in the detection JSON,
+exactly like a GPS mismatch: recorded, never blocking. The result (verified flag + raw
+detection JSON, including per-class confidence) is stored on the `PermitEntry` and shown
+as a badge plus a detail section on the admin permit view.
+
+**"Not verified" vs. "check failed" are shown differently.** If the service was
+unreachable, the admin UI shows a muted **"PPE check failed"** rather than the amber
+**"PPE not verified"** — an infrastructure outage and a genuine absence of PPE are very
+different signals, and previously both rendered identically, which made a stopped
+`ppe-service` look like universal PPE non-compliance. The backend also probes
+`GET /health` once at startup and logs a loud warning if the service is down, so this
+failure mode is visible before any permit is opened rather than only in per-request logs.
+
+**Running it:** see `ppe-service/README.md`. In short:
+```bash
+cd ppe-service
+python -m venv venv
+venv\Scripts\pip install -r requirements.txt
+venv\Scripts\uvicorn main:app --port 8000
+```
+Run it once ahead of any live demo so the model weights are already cached locally —
+`GET /health` should respond instantly with no download happening.
+
+---
+
+## 8. SMS integration
+
+All outbound messages (entry notification, exit confirmation link, Level 1/Level 2
+escalation alerts) go through `backend/src/services/smsService.js`, which builds the
+message text and always logs the outcome to `SmsLog`, regardless of which provider
+actually sends it. The provider itself is swappable via `SmsFactory`:
+
+- **`mock`** — logs the message instead of sending, ~200ms simulated delay, always
+  reports delivered. Used for local development without any SMS cost.
+- **`fast2sms`** — real integration with [Fast2SMS](https://www.fast2sms.com)'s bulk
+  REST API. Numbers are converted from the app's stored E.164 format (`+91XXXXXXXXXX`)
+  to the bare 10-digit format Fast2SMS's "Quick" route expects.
+
+Selected via `SMS_PROVIDER` in `backend/.env`.
+
+> **Gotcha: `SMS_PROVIDER` wins over `MOCK_SMS`.** `SmsFactory` reads
+> `process.env.SMS_PROVIDER` first and only falls back to checking `MOCK_SMS` when
+> `SMS_PROVIDER` is **unset**. So if `SMS_PROVIDER="fast2sms"` is present, setting
+> `MOCK_SMS="true"` alone does nothing — real messages still go out (and fail, if the
+> Fast2SMS wallet is empty). To switch to mock, set **both**:
+>
+> ```
+> MOCK_SMS="true"
+> SMS_PROVIDER="mock"
+> ```
+>
+> and switch both back (`"false"` / `"fast2sms"`) for a real rehearsal or demo. The
+> backend reads env once at boot, so restart it after changing either.
+
+In mock mode every message body — including the worker's `/confirm/<token>` link — is
+printed to the backend console as `[MOCK SMS] To: ... | Body: ...`, so the full exit →
+confirm flow is still clickable end-to-end without sending a single real SMS.
+
+The exit-confirmation link points at `FRONTEND_URL/confirm/<token>` — for local testing
+with a real phone, this needs to be a publicly reachable URL (e.g. an `ngrok` tunnel to
+the frontend dev server), since a phone on the mobile network can't reach
+`localhost:3000` directly.
+
+---
+
+## 8a. PDF compliance export
+
+`GET /api/admin/permits/:id/export-pdf` (`backend/src/services/pdfExportService.js`)
+renders a single-permit audit-trail PDF and streams it directly to the response — same
+streaming pattern as the QR-label ZIP export, not buffered in memory first. Covers
+everything the admin dashboard shows for that permit in one downloadable document:
+manhole, contractor/sub-contractor chain, supervisor, worker phone, entry/exit
+timestamps and GPS (with mismatch flags), entry/exit photos embedded inline,
+entry/exit PPE confidence scores, the full SMS log with delivery status, and the
+resolution note + resolving admin if the permit was manually closed. A missing or
+corrupt photo file degrades that one section rather than failing the whole export.
+
+**Worker phone is shown unmasked in this export**, unlike the dashboard table (which
+masks it for day-to-day viewing) — this document *is* the compliance record a
+contractor or inspector would need outside the live dashboard, and a masked phone
+number in an audit export would defeat the point of the export.
+
+Reachable from the admin permit detail view via an **Export PDF** button.
+
+> **Built and caught by actually rendering the output, not by the HTTP status code.**
+> The first version returned 200 with a full-size PDF, but the content was silently
+> broken: label/value pairs overlapping, sections truncated after the first few rows,
+> and trailing blank pages. Root cause was two separate pdfkit misuses — writing each
+> row as two separately-positioned `.text()` calls (which doesn't reliably advance
+> pdfkit's internal cursor by a consistent amount across both calls) and passing
+> explicit x/y coordinates to `.image()` (which excludes it from pdfkit's automatic
+> layout flow, so a hand-guessed `moveDown()` afterward doesn't actually reserve the
+> space the image occupies). Fixed by using one `.text()` call per row and letting
+> `.image()` draw at, and advance past, the current cursor with no explicit
+> coordinates. This class of bug is invisible to a `res.status === 200` check — it only
+> shows up if the PDF is actually opened and read.
+
+---
+
+## 9. API reference
+
+All routes are mounted under `/api`. Role column shows which `auth([...])` roles are
+required; "public" means no auth header needed (still rate-limited where noted).
+
+### Auth — `/api/auth` (rate-limited, 10 req / 15 min)
+| Method & path | Role | Purpose |
+|---|---|---|
+| `POST /admin/login` | public | Admin login → JWT |
+| `POST /supervisor/login` | public | Supervisor login (by phone) → JWT |
+| `POST /contractor/login` | public | Contractor login → JWT |
+
+### Work orders — `/api/work-orders`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `POST /` | admin | Create a work order — unclaimed; no supervisor field |
+| `GET /` | admin, supervisor | List (filterable, paginated). For a supervisor: jobs they've claimed + unclaimed jobs at their own contractor — see [Work order claim model](#work-order-claim-model) |
+| `GET /:id` | admin, supervisor | Get one, with relations |
+| `PATCH /:id` | admin | Update (claim fields are not editable here — claiming only happens via `POST /supervisor/permit/open`) |
+| `DELETE /:id` | admin | Delete |
+
+### Permits — `/api/supervisor/permit`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `POST /open` | supervisor | Open a permit — multipart: photo, qr_token, GPS, worker phone |
+| `POST /exit` | supervisor | Log exit — multipart: photo, qr_token, GPS; generates the worker confirm token |
+| `GET /by-work-order/:workOrderId` | admin, supervisor | Live permit status, timers, GPS, PPE, SMS history |
+| `POST /:id/resolve` | admin | Manually close a stuck (`unconfirmed`/`escalated`) permit — records the acting admin + timestamp |
+
+### Public worker confirmation — `/api/public` (rate-limited, 10 req / 15 min)
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /permit/confirm/:token` | public | Read-only preview before confirming |
+| `POST /permit/confirm/:token` | public | "I'm Safe" — closes the permit, unlocks payment |
+| `POST /escalation/:level/ack/:token` | public | Acknowledge an L1 or L2 escalation SMS — records who/when, never changes permit status |
+
+### QR scan — `/api/scan` (rate-limited, 60 req / 15 min)
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /:qr_token` | public | Pure identity lookup — resolves a scanned token to a manhole, authorizes nothing |
+
+### QR label generation — `/api/admin/qr`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /manhole/:manholeId` | admin | Download one printable SVG QR label |
+| `GET /bulk` | admin | Download a ZIP of every manhole's QR label |
+
+### Compliance export — `/api/admin/permits`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /:id/export-pdf` | admin | Download a PDF audit trail for one permit — GPS, PPE, photos, SMS log, resolution |
+
+### Contractor self-service — `/api/contractor`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /me` | contractor | Own profile |
+| `GET /supervisors` | contractor | List own active supervisors |
+| `GET /work-orders` | contractor | Read-only list of own work orders |
+| `POST /supervisors` | contractor | Add a supervisor |
+| `PATCH /supervisors/:id` | contractor | Update own supervisor |
+| `PATCH /supervisors/:id/deactivate` | contractor | Soft-deactivate own supervisor |
+
+### Reference / misc
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /api/reference/contractors` | admin, supervisor | Dropdown data |
+| `GET /api/reference/manholes` | admin, supervisor | Dropdown data, filterable by `?ward=` |
+| `PATCH /api/admin/manholes/:id/location` | admin | Set a manhole's real GPS coordinates |
+| `GET /api/reference/supervisors` | admin, supervisor | Dropdown data, filterable by `?contractor_id=` |
+
+### Static files
+| Path | Role | Purpose |
+|---|---|---|
+| `/uploads/*` | admin, supervisor | Entry/exit evidence photos |
+
+---
+
+## 10. Frontend surfaces
+
+- **Login** (`/login`) — one form, a role toggle (admin / supervisor / contractor).
+- **Admin** (`/admin/*`, desktop) — live permit ledger with filters and pagination,
+  4-chart analytics row (status breakdown, GPS risk meter with drill-down, close-time
+  trend, per-contractor risk table), work order creation, QR label generation +
+  per-manhole GPS calibration, and a permit detail slide-over (timeline, GPS readout,
+  PPE detection result, photos, SMS history, manual-resolve form).
+- **Supervisor** (`/supervisor/*`, **mobile-only** — desktop browsers are shown a
+  redirect message, since the flow needs a real camera and GPS) — today's assigned work
+  orders, and the step-by-step open/exit flow: scan → GPS → photo → (worker phone, open
+  only) → submit.
+- **Contractor** (`/contractor/*`, desktop) — own profile, supervisor roster management
+  (add/edit/deactivate), read-only view of assigned work orders.
+- **Worker confirmation** (`/confirm/:token`, public, no login) — opened from the exit
+  SMS on any device. Shows a fact block, one button ("I'm Safe"), and distinct messages
+  for already-confirmed / expired / invalid links.
+
+---
+
+## 11. Running the project
+
+Three processes, each in its own terminal.
+
+### Backend
+```bash
+cd backend
+npm install
+npx prisma migrate deploy
+npx prisma db seed
+npm run dev          # http://localhost:5000
+```
+
+### Frontend
+```bash
+cd frontend
+npm install
+npm run dev           # http://localhost:3000
+```
+
+### PPE service (optional — permit-opening works without it)
+```bash
+cd ppe-service
+python -m venv venv
+venv\Scripts\pip install -r requirements.txt
+venv\Scripts\uvicorn main:app --port 8000
+```
+
+### Tests
+```bash
+cd backend
+npm test              # jest + supertest, 6 suites / 21 tests
+
+cd ppe-service
+venv\Scripts\pip install -r requirements.txt   # adds pytest + httpx, test-only
+venv\Scripts\python -m pytest tests/ -v        # 11 tests, real model + real /detect
+```
+No frontend test suite (out of scope for the backend-logic test pass this project has
+gone through so far). Backend tests run against the real dev SQLite database and
+create/clean up their own rows, so run them with the backend dev server stopped to
+avoid the escalation job racing the fixtures. Keep SMS in mock mode when running them,
+or every test run attempts real sends.
+
+Note that `Manhole` rows require a `qr_token` (unguessable, `NOT NULL`); test fixtures
+generate one with `crypto.randomBytes(24).toString('hex')`, matching `prisma/seed.js`.
+The suite silently broke once when the `qr_token` split landed and fixtures weren't
+updated — if `manhole.create()` starts failing validation, that's why.
+
+Backend suites: `workOrder.test.js`, `permitLocationMissing.test.js` (pre-existing);
+`ppeDetectionService.test.js` (confidence-null-vs-zero contract, mocked `fetch`);
+`permitPpeIndependence.test.js` (entry/exit scores never overwrite each other);
+`permitResolveAudit.test.js` (resolve audit trail persists and reads back);
+`permitStateMachine.test.js` (full lifecycle + both branch transitions — see the note
+in that file on why `timerJob.js`'s cron closure is exercised via its own DB writes
+rather than invoked directly, since it isn't exported as a separate unit).
+
+PPE service suite (`ppe-service/tests/test_golden_images.py`) is new — nothing existed
+there before. **Known limitation, documented in `ppe-service/tests/README.md`:** the 5
+"positive" fixtures are crop/rotate/brightness/downscale variants of one verified real
+photo, not 5 independently-sourced scenes, because a second confidently-PPE stock photo
+wasn't reliably sourceable at the time. Each variant still exercises the real model
+against genuinely different pixels, so it's a real (if correlated) regression signal —
+drop additional real PPE photos into `fixtures/positive/` to strengthen it; the test
+auto-discovers every file in that directory.
+
+### For testing SMS links on a real phone
+The confirmation link needs to be reachable from outside your machine:
+```bash
+ngrok http 3000
+```
+then set `FRONTEND_URL` and `CORS_ORIGIN` in `backend/.env` to the ngrok URL, and
+restart the backend.
+
+---
+
+## 12. Environment variables
+
+All in `backend/.env`:
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | SQLite file path |
+| `JWT_SECRET` | Signs all session tokens — change before any real deployment |
+| `JWT_EXPIRES_IN` | Session lifetime |
+| `PORT` | Backend port |
+| `CORS_ORIGIN` | Comma-separated list of allowed frontend origins |
+| `FRONTEND_URL` | Base URL used to build QR scan links and SMS confirmation links |
+| `SMS_PROVIDER` / `MOCK_SMS` | `fast2sms` for real SMS, or `mock` for local dev. **Set both** — `SMS_PROVIDER` takes precedence (see [SMS integration](#8-sms-integration)) |
+| `FAST2SMS_API_KEY`, `FAST2SMS_ROUTE` | Fast2SMS credentials |
+| `NODAL_PHONE` | Where Level 2 escalation SMS goes |
+| `LOCATION_THRESHOLD_METERS` | Distance beyond which GPS is flagged as a mismatch |
+| `DEMO_MODE` | Short timers for a live pitch vs. real operating durations |
+| `CONFIRM_WINDOW_SECONDS` | Optional override of the worker confirmation window |
+| `PPE_SERVICE_URL` | Where the local PPE detection service is running |
+| `PPE_CONFIDENCE_THRESHOLD` | Optional override of the PPE detection threshold (default `0.15`) |
+
+> `backend/.env` is gitignored and has never been committed — the live Fast2SMS key
+> exists only in the local working copy, not in git history. Keep it that way.
+
+---
+
+## 13. Seeded demo accounts
+
+All passwords: `password123`.
+
+| Role | Identifier |
+|---|---|
+| Admin | `admin` |
+| Supervisor (John Doe — the SMS-verified test number) | `+919321814739` |
+| Supervisor (others) | see `backend/prisma/seed.js` |
+| Contractors | `contractor_alpha`, `contractor_omega`, `contractor_metro`, `contractor_nova` |
+
+---
+
+## 13a. What Changed in This Pass (Latest Feature Build)
+
+### Schema & Database
+- Added 8 new columns to `PermitEntry` for escalation acknowledgement: `l1_ack_token`, `l1_ack_used`, `l1_acked_by`, `l1_acked_at` (+ matching `l2_*` set)
+- Migration `20260803001500_add_escalation_ack_tokens` deployed successfully
+- Re-seeded demo data (4 contractors, 6 supervisors, 17 manholes, 4 work orders) after test cleanup
+
+### Backend Services & Routes
+- **PDF Export:** New service `src/services/pdfExportService.js` + controller `permitController.exportPermitPdf` + route `GET /api/admin/permits/:id/export-pdf`
+- **Escalation Ack:** New public route `POST /api/public/escalation/:level/ack/:token` + service `publicService.acknowledgeEscalation`
+- **Timer Job:** Updated `src/jobs/timerJob.js` to generate L1 and L2 ack tokens, embed ack links in escalation SMS
+- **SMS Templates:** Updated `src/services/smsService.js` to accept `ack_link` in context for escalation messages
+- **Permit Service:** Updated `getPermitByWorkOrder` to expose all 8 new ack fields in API response
+
+### Frontend Pages & Components
+- **PDF Export Button:** Added to `PermitDetail.jsx` detail view
+- **Escalation Ack Page:** New `src/pages/EscalationAck.jsx` — single-action page that POSTs to ack endpoint on load
+- **Escalation Ack Indicator:** New `EscalationAckDot` component in `AdminLedger.jsx` — red dot (sent, not acked) / green dot (acknowledged) next to status badge
+- **Ack Detail Section:** Added to `PermitDetail.jsx` — shows "Acknowledged by [role] · [time]" when ack was used
+- **API Wrapper:** New `api.acknowledgeEscalation()` and `api.exportPermitPdf()` in `frontend/src/api.js`
+- **Router:** Added `/escalation-ack/:level/:token` route in `App.jsx`
+
+### Test Coverage (13 new Jest + 11 new pytest)
+- `backend/tests/ppeDetectionService.test.js` — 5 tests on confidence semantics
+- `backend/tests/permitPpeIndependence.test.js` — 2 tests on entry/exit isolation
+- `backend/tests/permitResolveAudit.test.js` — 2 tests on admin audit trail
+- `backend/tests/permitStateMachine.test.js` — 4 tests on full lifecycle + escalation branches
+- `ppe-service/tests/test_golden_images.py` — 11 tests with 5 PPE + 5 non-PPE real/synthetic images
+
+### Dependencies
+- Backend: Added `pdfkit` for PDF generation
+- PPE Service: Added `pytest`, `httpx` (test-only, in requirements.txt)
+
+### Documentation
+- Updated tech stack table to list `pdfkit`
+- Added data model references to escalation ack fields
+- Added full "Escalation acknowledgement" security section
+- Added "8a. PDF compliance export" subsection
+- Added compliance export and escalation ack to API reference table
+- Updated test instructions with new suites and counts
+- Added limitations notes on ack token expiry, PDF page guards, frontend test gap
+- Added "Quick Start" script at the top for immediate runability
+
+---
+
+## 14. Known limitations / things left advisory on purpose
+
+- **Manhole GPS coordinates are fictional by default** (seeded as approximate Mumbai
+  coordinates). Any real-world scan will show a large distance until an admin
+  calibrates each manhole's real coordinates from the QR Codes page.
+- **GPS mismatch and PPE-not-verified never block a permit.** This is intentional (see
+  [Security model](#6-security-model)) — both are recorded and surfaced to admins, not
+  enforced.
+- **The PPE service is optional at runtime.** If it isn't running, permits still open
+  normally; `ppe_verified` is `false` and the failure is recorded in the detection JSON,
+  surfaced in the admin UI as "PPE check failed" (distinct from "not verified") and
+  warned about in the backend's startup log.
+- **PPE detection is tuned for recall, not precision.** At the current 0.15 threshold,
+  non-PPE gear that vaguely resembles the prompt classes can register a weak detection
+  and flip a permit to "PPE verified." The per-class confidences are shown on the permit
+  detail view precisely so an admin can judge a low-confidence result rather than trust
+  the boolean alone. This is a deliberate trade — see
+  [PPE detection](#7-ppe-detection-local-yolo-world-service).
+- **The exit PPE check shares the entry check's tuning.** Both run the same prompts and
+  threshold, so the recall/precision trade above applies equally to exit results — and
+  an exit photo framed on a worker climbing out may crop the very PPE it's looking for.
+- **`PermitEntry.location_missing`** is a deprecated flag, superseded by the split
+  `entry_location_missing`/`exit_location_missing`/`entry_location_mismatch`/
+  `exit_location_mismatch` fields already in the schema — but those split columns are
+  never actually written by the service layer today; `location_missing` is still the
+  only one populated, at both entry *and* exit. That means exit silently overwrites
+  whatever entry recorded: a permit with GPS missing at entry but present at exit will
+  read back as `location_missing: false`, losing the entry-time signal. Frontend
+  (`AdminLedger.jsx`, `PermitDetail.jsx`) reads only the old combined field, so UI and
+  backend agree with each other — they're just both looking at a field that can't
+  represent "missing at one step, present at the other." Left as-is pending a follow-up
+  pass to finish that migration.
+- **Unconfirmed permits do not escalate further** than the supervisor's own exit scan —
+  by design, not a bug (see [Escalation state machine](#5-escalation-state-machine)).
+- **Escalation acknowledgement has no login and no expiry.** Same tradeoff as the
+  worker confirmation link — it's designed to be tappable straight from an SMS on any
+  device, with no session required. Unlike the worker link, the ack token currently has
+  no expiry window and isn't cleared/rotated, so a very old, leaked ack link would still
+  work. Low-severity in practice (acknowledging changes nothing about permit status or
+  payment — see [Escalation acknowledgement](#escalation-acknowledgement)), but worth
+  knowing if this pattern gets reused for something with more consequence.
+- **`l1_acked_by`/`l2_acked_by` record which link was tapped, not who tapped it.** The
+  value is a fixed role label ("Supervisor" / "Nodal officer") assigned by which token
+  was used, not an authenticated identity — anyone with the link can acknowledge as that
+  role. This is the same tradeoff as the worker confirmation link (no login by design,
+  tappable straight from an SMS), but it does mean the acknowledgement answers "was this
+  link opened," not "did the actual supervisor/nodal officer see it." It's a visibility
+  signal for admins, not an authorization or identity boundary — nothing safety-critical
+  depends on it.
+- **PDF export has no page-count guard.** A permit with an unusually long SMS history
+  will simply flow onto more pages via pdfkit's automatic pagination — untested at
+  scale, but not expected to be a real problem given how few SMS types exist per
+  permit.
+- **The frontend has no automated test coverage.** The backend test pass added 13 new
+  Jest tests and an 11-test PPE golden-image suite; the frontend (including the new PDF
+  export button and escalation-ack page) is verified manually only, consistent with
+  this project's test-coverage pass having been explicitly scoped to backend logic.
+- **The PPE golden-image suite's 11 passing tests prove less than the count implies.**
+  5 of those are crop/rotate/brightness/downscale variants of one real verified photo,
+  not five independently-sourced scenes (documented in `ppe-service/tests/README.md`).
+  So the suite is real evidence of robustness to those specific image transforms on that
+  one sample — it is not evidence the model generalizes across different people,
+  lighting, or gear. "11 tests passing" should not be read as "validated to generalize."
+- **The per-work-order timer only tunes L1.** L2 (nodal) escalation is still a fixed
+  offset after L1 actually fires, regardless of how the work order's own
+  `estimated_end_time` compares — see
+  [Per-work-order escalation timer](#per-work-order-escalation-timer). This was a
+  deliberate scope boundary, not an oversight: L2 exists to guarantee a hard ceiling on
+  how long an unresolved L1 alert can go unescalated, and making that ceiling itself
+  job-specific would blur that guarantee.
+- **No re-claiming or transfer of a claimed work order.** If the supervisor who claimed
+  a job becomes genuinely unavailable mid-job (sick, pulled onto something else), there
+  is currently no way for a different supervisor — or an admin — to take over that
+  work order's permit. This was an explicit scope boundary for the claim model (see
+  [Work order claim model](#work-order-claim-model)), not an oversight: an admin-override
+  transfer path is a reasonable follow-up, but it needs its own audit trail (who
+  transferred it, from whom, why) rather than being bolted on as a side effect of
+  something else.
+- **`WorkOrder.supervisor_id` is legacy and unused, but not dropped from the schema.**
+  Nullable, kept only so work orders created before the claim model don't lose their
+  historical value; nothing reads or writes it anymore (`claimed_by_supervisor_id`/
+  `claimed_at` are the real thing). A future cleanup pass could drop the column and its
+  relation entirely once no queries reference it for backward-compat display.
+- **Fast2SMS is a live, metered API once `MOCK_SMS=false`.** The Jest suite forces mock
+  mode for itself regardless of `.env` (`tests/jest.setup.js`, wired via
+  `jest.config.js`), so `npm test` can never hit the live provider — but the live app
+  itself still will if `.env` is switched to a real provider for a demo. Set
+  `MOCK_SMS=true` back in `.env` after — this is the same guidance already given for local
+  development in [§8 SMS integration](#8-sms-integration).

@@ -1,0 +1,183 @@
+/*
+  ManholeSafe design tokens — single source of truth for every page.
+
+  Light is the default surface app-wide, built from the requested palette
+  (darkest to lightest: #64868E steel-teal, #98B4A6 sage, #D1E4D1 pale mint,
+  #F3FBF1 near-white mint). #64868E doubles as the brand accent (primary
+  buttons, active nav, focus rings) since it is the only one of the four with
+  enough contrast to work as an accent on its own siblings — the other three
+  are surface tones, not action colors.
+
+  Status colors (good/warning/serious/critical) are intentionally NOT drawn
+  from this palette — they stay a separate, fixed, safety-semantic set (this
+  app's escalation/PPE/GPS badges are safety signals, and collapsing "warning"
+  into a color that's one shade off the brand teal would make it harder to
+  spot at a glance, not easier). Categorical chart series are untouched for
+  the same reason: they're a validated, contrast-checked set for data
+  identity, independent of UI chrome.
+
+  The previous all-dark palette is preserved verbatim as an opt-in
+  [data-theme='dark'] block below, in case a dark mode toggle is added later.
+*/
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --surface-0: #f3fbf1;   /* page plane */
+  --surface-1: #ffffff;   /* card / chart surface */
+  --surface-2: #e3efe0;   /* raised card, input bg */
+  --surface-3: #d1e4d1;   /* hover wash, hairline gridline */
+
+  /* Ink */
+  --ink-primary: #16211f;
+  --ink-secondary: #3c544f;
+  --ink-muted: #72857f;
+  --ink-on-accent: #f6fbf4;
+
+  /* Borders */
+  --border-hairline: rgba(60, 84, 79, 0.14);
+  --border-strong: rgba(60, 84, 79, 0.3);
+
+  /* Brand accent — the darkest of the four requested colors, the only one
+     with enough contrast against the light surfaces to work as a button/
+     active-state fill. */
+  --accent: #64868e;
+  --accent-ink: #f6fbf4;
+
+  /* Status palette — fixed, never themed, never reused for series identity */
+  --status-good: #2f8f4e;
+  --status-warning: #c98a22;
+  --status-serious: #c97142;
+  --status-critical: #c1473f;
+
+  /* Categorical series (fixed order — never cycle/reassign) */
+  --series-1: #3987e5; /* blue */
+  --series-2: #d95926; /* orange */
+  --series-3: #199e70; /* aqua */
+  --series-4: #c98500; /* yellow */
+  --series-5: #d55181; /* magenta */
+  --series-6: #008300; /* green */
+  --series-7: #9085e9; /* violet */
+  --series-8: #e66767; /* red */
+
+  /* Sequential — built from the requested palette directly (100 = deepest,
+     700 = lightest still distinguishable from --surface-1). #F3FBF1 itself
+     is reserved for the page background only — using it as a ramp stop would
+     make the lightest step disappear against the page it sits on. */
+  --sequential-100: #3c544f;
+  --sequential-300: #64868e;
+  --sequential-500: #98b4a6;
+  --sequential-700: #d1e4d1;
+
+  --font-display: 'Fraunces', serif;
+  --font-body: 'IBM Plex Sans', sans-serif;
+  --font-mono: 'IBM Plex Mono', monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Touch targets (Supervisor/Worker mobile surfaces) */
+  --touch-target: 48px;
+}
+
+/* Preserved exactly as the app's previous (and only) default, now opt-in.
+   Nothing currently sets data-theme="dark" — kept so a future dark-mode
+   toggle has real values to switch to instead of starting from scratch. */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --surface-0: #0d0d0d;
+  --surface-1: #1a1a19;
+  --surface-2: #232322;
+  --surface-3: #2c2c2a;
+  --ink-primary: #ffffff;
+  --ink-secondary: #c3c2b7;
+  --ink-muted: #898781;
+  --ink-on-accent: #16130a;
+  --border-hairline: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --accent: #c98500;
+  --accent-ink: #16130a;
+  --status-good: #0ca30c;
+  --status-warning: #fab219;
+  --status-serious: #ec835a;
+  --status-critical: #e66767;
+  --sequential-100: #184f95;
+  --sequential-300: #256abf;
+  --sequential-500: #3987e5;
+  --sequential-700: #86b6ef;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-body);
+  color: var(--ink-primary);
+  background: var(--surface-0);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+a {
+  color: inherit;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  letter-spacing: 0.01em;
+}
+
+.display {
+  font-family: var(--font-display);
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

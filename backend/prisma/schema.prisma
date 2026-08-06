@@ -1,0 +1,228 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Contractor {
+  id                  Int          @id @default(autoincrement())
+  username            String?      @unique
+  password            String?
+  name                String
+  // Kept as a flat string rather than a related SubContractor entity: for
+  // this project's scope a contractor has at most one sub-contractor name
+  // on file, not a many-to-many relationship across jobs. Revisit only if
+  // a contractor needs to track multiple distinct sub-contractors.
+  sub_contractor_name String?
+  workOrders          WorkOrder[]
+  supervisors         Supervisor[]
+}
+
+model Manhole {
+  id         Int          @id @default(autoincrement())
+  qr_code_id String       @unique
+  // Separate from qr_code_id (the human-readable label). This is the
+  // unguessable value actually encoded in the printed QR — generated
+  // server-side only, never client-supplied.
+  qr_token   String       @unique
+  ward       String
+  lat        Float
+  lng        Float
+  workOrders WorkOrder[]
+}
+
+model Supervisor {
+  id            Int          @id @default(autoincrement())
+  name          String
+  phone         String       @unique
+  password      String
+  contractor_id Int
+  is_active     Boolean      @default(true)
+  contractor    Contractor   @relation(fields: [contractor_id], references: [id])
+  // Legacy relation for WorkOrder.supervisor_id — see the field comment on
+  // WorkOrder for why this is no longer written to.
+  workOrders    WorkOrder[]  @relation("WorkOrderAssigned")
+  // The real relation under the claim model: work orders this supervisor has
+  // actually claimed by being first to scan them. See WorkOrder.claimed_by_supervisor_id.
+  claimedWorkOrders WorkOrder[] @relation("WorkOrderClaimedBy")
+}
+
+model Admin {
+  id       Int    @id @default(autoincrement())
+  username String @unique
+  password String
+
+  resolvedPermits PermitEntry[]
+}
+
+model WorkOrder {
+  id                 Int          @id @default(autoincrement())
+  manhole_id         Int
+  contractor_id      Int
+  // Legacy: previously the admin-selected supervisor, required at creation.
+  // Superseded by the claim model below — an admin no longer names a
+  // supervisor when creating a work order, so this is never written to by
+  // createWorkOrder anymore and is nullable purely for that reason. Kept
+  // (not dropped) only so pre-existing rows created under the old model
+  // don't lose their historical value. Nothing in application code reads
+  // this for authorization or display anymore — use claimed_by_supervisor_id.
+  supervisor_id      Int?
+  // Set the moment a supervisor first successfully scans this work order's
+  // QR to open a permit — see permitService.authorizeManholeForWorkOrder and
+  // workOrderService.attemptClaim for the atomic claim itself. Null means
+  // "not yet claimed": any supervisor belonging to `contractor_id` is
+  // eligible to claim it by being first to scan. Once set, it never changes
+  // in this pass — no re-claiming or transfer to a different supervisor
+  // (a claimed-supervisor-unavailable scenario is an explicit admin-override
+  // follow-up, not handled here).
+  claimed_by_supervisor_id Int?
+  claimed_at         DateTime?
+  scheduled_time     DateTime
+  estimated_end_time DateTime?
+  status             String       @default("pending") // pending, in_progress, completed
+  payment_status     String       @default("pending") // pending, paid
+  created_at         DateTime     @default(now())
+
+  manhole            Manhole      @relation(fields: [manhole_id], references: [id])
+  contractor         Contractor   @relation(fields: [contractor_id], references: [id])
+  supervisor         Supervisor?  @relation("WorkOrderAssigned", fields: [supervisor_id], references: [id])
+  claimedBy          Supervisor?  @relation("WorkOrderClaimedBy", fields: [claimed_by_supervisor_id], references: [id])
+  permitEntry        PermitEntry?
+
+  @@index([manhole_id, status])
+  // Powers two supervisor-facing queries: "jobs I've claimed" and "unclaimed
+  // jobs available to my contractor" (see workOrderService.getWorkOrdersForSupervisor).
+  @@index([claimed_by_supervisor_id])
+  @@index([contractor_id, status])
+}
+
+model PermitEntry {
+  id                      Int       @id @default(autoincrement())
+  work_order_id           Int       @unique
+  // Who physically opened/executed this permit is no longer tracked here —
+  // that's WorkOrder.claimed_by_supervisor_id now (the prior pass's
+  // actual_supervisor_id field lived on PermitEntry; superseded because the
+  // claim belongs to the work order for its whole duration, not to one
+  // permit — see WorkOrder for the current model).
+  worker_phone            String
+  emergency_contact_phone String?
+  entry_photo_path        String?
+  entry_time              DateTime? @default(now())
+  entry_lat               Float?
+  entry_lng               Float?
+  exit_photo_path         String?
+  exit_time               DateTime?
+  exit_lat                Float?
+  exit_lng                Float?
+  worker_confirmed_time   DateTime?
+  worker_confirm_expires_at DateTime?
+  // GPS captured on the worker's own device at the moment they tap "I'm safe",
+  // kept separate from exit_lat/exit_lng (which are the supervisor's device at
+  // exit-scan time). These are two different people's phones answering two
+  // different questions: "the supervisor says the worker came out" vs. "the
+  // worker themself says so, from here". Only the second is independent
+  // evidence, and it's worthless if merged into the supervisor's coordinates.
+  // Null when the worker denied location or their device has no GPS — the
+  // confirmation is still accepted (never blocked), just flagged.
+  worker_confirm_lat      Float?
+  worker_confirm_lng      Float?
+  worker_confirm_location_missing Boolean @default(false)
+  // Deprecated: superseded by the entry_/exit_ split below. Left in place
+  // (not removed) because permitService.js still reads/writes it and this
+  // pass is schema/seed only — remove this column and the split fields'
+  // service-layer wiring together in the next pass.
+  location_missing        Boolean   @default(false)
+  // Split from a single undifferentiated flag: GPS drift (mismatch) and GPS
+  // never returning a value (missing) are distinct failure modes, and can
+  // occur independently at entry vs. exit.
+  entry_location_mismatch Boolean   @default(false)
+  exit_location_mismatch  Boolean   @default(false)
+  entry_location_missing  Boolean   @default(false)
+  exit_location_missing   Boolean   @default(false)
+  // Generated at exit-scan time (not entry) for the worker safety
+  // confirmation link. Random/unguessable, single-use via the _used flag.
+  worker_confirm_token      String?   @unique
+  worker_confirm_token_used Boolean   @default(false)
+  status                  String    @default("in_progress") // in_progress, pending_confirmation, unconfirmed, escalated, closed
+  admin_resolution_note   String?
+  // Who manually closed this permit, and when. Manually resolving a stuck
+  // permit is the single most auditable action in the system — it overrides
+  // the safety state machine on a human's say-so — so the acting admin is
+  // recorded from their JWT (never trusted from the request body). Nullable
+  // because only manually-resolved permits ever have it set.
+  resolved_by_admin_id    Int?
+  resolved_at             DateTime?
+  // Advisory only, matching the GPS-mismatch pattern: a low-confidence or
+  // negative PPE detection is recorded and surfaced to admins, never blocks
+  // permit opening. Checked against the entry photo at open time.
+  ppe_verified            Boolean   @default(false)
+  ppe_detection_result    String?
+  // Highest single-detection confidence from the PPE check, denormalized out
+  // of ppe_detection_result's JSON so it can be sorted/filtered in SQL — the
+  // boolean alone can't distinguish a 16% marginal hit from a 63% clear one.
+  // Null when the check never ran or failed outright.
+  ppe_max_confidence      Float?
+  // Same three fields again for the exit photo. Kept as separate columns
+  // rather than reusing the entry ones because "was PPE worn going in" and
+  // "was it still worn coming out" are independent facts an admin compares —
+  // overwriting the entry result at exit time would destroy the first.
+  // Null across all three when the permit has not been exited yet.
+  exit_ppe_verified       Boolean?
+  exit_ppe_detection_result String?
+  exit_ppe_max_confidence Float?
+
+  // Escalation acknowledgement — same single-use-token architecture as
+  // worker_confirm_token above, applied to a second use case: recording
+  // that a human has actually seen an escalation SMS, distinct from
+  // resolving the permit. Tapping the link sets *_ack_used and
+  // *_acked_by; it deliberately does NOT change `status` — an
+  // acknowledged escalation is still exactly as urgent as an
+  // unacknowledged one, this only tells an admin whether anyone is
+  // already on it. L1 and L2 get separate tokens because they're sent to
+  // different people (supervisor vs. nodal officer) at different times;
+  // reusing one token across both would let an L1 tap silently satisfy
+  // an L2 alert nobody has actually seen.
+  l1_ack_token            String?   @unique
+  l1_ack_used             Boolean   @default(false)
+  // No login on this link (same reasoning as worker_confirm_token — it's
+  // tapped straight from an SMS), so "who" is only as specific as which
+  // token was used: a fixed label ("Supervisor"/"Nodal officer"), not an
+  // authenticated identity.
+  l1_acked_by             String?
+  l1_acked_at             DateTime?
+  l2_ack_token            String?   @unique
+  l2_ack_used             Boolean   @default(false)
+  l2_acked_by             String?
+  l2_acked_at             DateTime?
+
+  workOrder               WorkOrder @relation(fields: [work_order_id], references: [id])
+  resolvedByAdmin         Admin?    @relation(fields: [resolved_by_admin_id], references: [id])
+  smsLogs                 SmsLog[]
+
+  // The timer job polls every 30s by status, and reads entry_time for
+  // stuck/overdue permits. Both were previously unindexed full-table scans.
+  @@index([status])
+  @@index([entry_time])
+  @@index([worker_confirm_expires_at])
+  @@index([resolved_by_admin_id])
+}
+
+model SmsLog {
+  id              Int         @id @default(autoincrement())
+  permit_entry_id Int
+  message_type    String      // entry, exit, escalation_supervisor, escalation_nodal
+  delivery_status String      @default("sent") // sent, delivered, failed
+  sent_at         DateTime    @default(now())
+
+  permitEntry     PermitEntry @relation(fields: [permit_entry_id], references: [id])
+
+  // Timer job filters smsLogs by (permit_entry_id, message_type) for every
+  // active permit on every poll; this was an unindexed lookup.
+  @@index([permit_entry_id, message_type])
+}

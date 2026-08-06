@@ -1,0 +1,9 @@
+node_modules
+# Keep environment variables out of version control
+.env
+
+/src/generated/prisma
+
+# Winston file transport output (backend/src/config/logger.js) — local dev
+# log, not something to version.
+/logs
