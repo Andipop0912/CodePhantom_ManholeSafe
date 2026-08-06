@@ -1033,6 +1033,7 @@ All in `backend/.env`:
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | SQLite file path |
+| `NODE_ENV` | `development` locally (default in `.env`) — enables debug logging and PPE detection. `production` disables PPE detection entirely (see [Known limitations](#14-known-limitations--things-left-advisory-on-purpose)) and suppresses stack traces in error responses. |
 | `JWT_SECRET` | Signs all session tokens — change before any real deployment |
 | `JWT_EXPIRES_IN` | Session lifetime |
 | `PORT` | Backend port |
