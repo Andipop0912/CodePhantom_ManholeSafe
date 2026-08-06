@@ -50,9 +50,19 @@ router.get('/reference/contractors', auth(['admin', 'supervisor']), async (req, 
 
 router.get('/reference/manholes', auth(['admin', 'supervisor']), async (req, res, next) => {
   try {
-    const { ward } = req.query;
+    const { ward, city_id: cityId } = req.query;
+    // Both filters are optional and independent — ?city_id narrows to one
+    // city (a no-op today, since every manhole is Mumbai, but real once a
+    // second city exists), ?ward narrows further within that. Combining an
+    // empty object with either/both present matches Prisma's usual
+    // "only include keys that were actually supplied" pattern used
+    // elsewhere in this file.
+    const where = {};
+    if (ward) where.ward = String(ward);
+    if (cityId) where.city_id = Number(cityId);
+
     const rows = await prisma.manhole.findMany({
-      where: ward ? { ward: String(ward) } : {},
+      where,
       orderBy: { qr_code_id: 'asc' },
     });
     res.json(rows);

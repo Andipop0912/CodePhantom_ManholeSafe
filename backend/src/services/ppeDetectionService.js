@@ -16,6 +16,33 @@ const PPE_SERVICE_URL = process.env.PPE_SERVICE_URL || 'http://localhost:8000';
 // manhole must still be able to start work even if the local service is
 // down or slow.
 const detectPpe = async (photoPath) => {
+  // PPE detection only ever runs against a local YOLO-World process (see
+  // PPE_SERVICE_URL above) — there is no production deployment of
+  // ppe-service, so calling out to it in production would just be a network
+  // call to nothing, guaranteed to fail after the 10s timeout on every
+  // single permit. Short-circuiting here skips that wasted call outright
+  // rather than relying on the existing failure path to eventually time out
+  // to the same effective result. Shape matches the two branches below
+  // exactly (ppe_verified/ppe_max_confidence/ppe_detection_result/skipped)
+  // so permitService.js and every existing consumer need no changes —
+  // predictions/model live inside ppe_detection_result, same as a normal
+  // detection result or a failed one, not flattened to the top level.
+  if (process.env.NODE_ENV === 'production') {
+    return {
+      ppe_verified: false,
+      // Null, not 0 — same reasoning as the failure branch below: no check
+      // ran, so there is no score to report, which is a different fact from
+      // a check that ran and found nothing.
+      ppe_max_confidence: null,
+      ppe_detection_result: {
+        predictions: [],
+        model: 'skipped-in-production',
+        checked_at: new Date().toISOString(),
+      },
+      skipped: true,
+    };
+  }
+
   try {
     const imageBuffer = fs.readFileSync(photoPath);
     const filename = path.basename(photoPath);

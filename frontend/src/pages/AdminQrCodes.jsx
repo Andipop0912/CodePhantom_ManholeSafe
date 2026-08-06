@@ -325,14 +325,21 @@ function LocationEditor({ manhole, onSaved }) {
       setError('Location is not supported in this browser.');
       return;
     }
-    // Not a secure-context issue in normal use (localhost and the ngrok
-    // HTTPS tunnel both qualify) — the two things that actually cause
-    // silent-feeling failures here are (a) the browser's permission prompt
-    // appearing near the address bar, easy to miss with no reaction in the
-    // page itself, and (b) a denied/blocked permission, which previously
-    // showed the same generic message as every other failure. Both are
-    // fixed below: a visible "locating…" state, and the real reason for a
-    // failure instead of one catch-all string.
+    // Browsers only expose geolocation on a "secure context": HTTPS, or the
+    // literal host `localhost`/`127.0.0.1`. Visiting the dev server by its
+    // LAN IP (e.g. http://192.168.x.x:3000, common when testing from a
+    // phone on the same network) is neither — getCurrentPosition then fails
+    // immediately with a PERMISSION_DENIED-shaped error that has nothing to
+    // do with the site's actual permission setting, and the old generic
+    // "permission was denied, check your browser's site settings" message
+    // sent someone looking in exactly the wrong place. Checked explicitly so
+    // that case gets its own, actionable message instead.
+    if (!window.isSecureContext) {
+      setError(
+        `Location requires HTTPS (or "localhost") — this page is open at ${window.location.origin}, which the browser won't grant location access to. Use https://, or open this via localhost.`
+      );
+      return;
+    }
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
@@ -342,14 +349,19 @@ function LocationEditor({ manhole, onSaved }) {
       },
       (err) => {
         setLocating(false);
+        // The native err.message (e.g. "User denied Geolocation",
+        // "Timeout expired") is appended so a failure that doesn't match one
+        // of the three known codes still tells you something concrete
+        // instead of just "could not read your current location" — that
+        // catch-all previously gave no way to tell what actually went wrong.
         if (err.code === err.PERMISSION_DENIED) {
           setError('Location permission was denied. Check your browser\'s site settings and allow location for this page, then try again.');
         } else if (err.code === err.POSITION_UNAVAILABLE) {
-          setError('Your device could not determine a location right now.');
+          setError(`Your device could not determine a location right now.${err.message ? ` (${err.message})` : ''}`);
         } else if (err.code === err.TIMEOUT) {
           setError('Location request timed out. Try again.');
         } else {
-          setError('Could not read your current location.');
+          setError(`Could not read your current location.${err.message ? ` (${err.message})` : ''}`);
         }
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }

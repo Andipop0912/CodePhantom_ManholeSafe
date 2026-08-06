@@ -1099,6 +1099,13 @@ genuinely unclaimed, to demonstrate what "available to claim" looks like.
   normally; `ppe_verified` is `false` and the failure is recorded in the detection JSON,
   surfaced in the admin UI as "PPE check failed" (distinct from "not verified") and
   warned about in the backend's startup log.
+- **PPE detection is disabled in production deployments.** During development it runs
+  locally via YOLO-World and is advisory-only. Gated on `NODE_ENV` (`ppeDetectionService.detectPpe`
+  short-circuits when `NODE_ENV=production`, storing `model: "skipped-in-production"` in
+  the detection JSON instead of ever calling out to a `ppe-service` process that doesn't
+  exist in a production deployment); the backend's own startup log also skips probing the
+  PPE service's `/health` endpoint in that case, logging "PPE detection disabled for
+  production" instead of the usual reachability check.
 - **PPE detection is tuned for recall, not precision.** At the current 0.15 threshold,
   non-PPE gear that vaguely resembles the prompt classes can register a weak detection
   and flip a permit to "PPE verified." The per-class confidences are shown on the permit

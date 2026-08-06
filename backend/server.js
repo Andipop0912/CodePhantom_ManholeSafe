@@ -27,7 +27,17 @@ const checkPpeService = async () => {
 const server = app.listen(PORT, () => {
   logger.info(`Server listening on port ${PORT}`);
   startBackgroundJobs();
-  checkPpeService();
+
+  if (process.env.NODE_ENV === 'production') {
+    // PPE detection short-circuits before ever calling out to ppe-service
+    // in production (see ppeDetectionService.detectPpe) — probing /health
+    // here would just log a misleading "unreachable, every permit will
+    // show PPE check failed" warning for a service production was never
+    // going to call in the first place.
+    logger.info('PPE detection disabled for production');
+  } else {
+    checkPpeService();
+  }
 });
 
 const exitHandler = () => {

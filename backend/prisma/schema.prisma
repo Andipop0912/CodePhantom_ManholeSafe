@@ -10,6 +10,39 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// Scaffolding for eventual multi-city support — right now the app only ever
+// operates in one city (Mumbai, seeded as the single City row by seed.js),
+// but Manhole and Ward both carry a real city_id FK from the start so a
+// second city is a data change later, not a schema migration.
+model City {
+  id         Int      @id @default(autoincrement())
+  name       String
+  // Municipal corporation code (e.g. "MMC" for Mumbai Municipal
+  // Corporation) — short, stable identifier distinct from the display name.
+  code       String   @unique
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  wards    Ward[]
+  manholes Manhole[]
+}
+
+// New reference table — there was no pre-existing Ward model in this schema
+// before this migration. Manhole.ward has always been (and remains) a plain
+// free-text string, not a relation; this table does not replace it. Ward
+// exists purely to hold city_id per ward as requested, without touching the
+// string column every ward filter/group-by in the admin UI and the
+// reference API already reads. Normalizing Manhole.ward itself into a
+// relation to this table would be a much larger, separate change.
+model Ward {
+  id      Int    @id @default(autoincrement())
+  name    String
+  city_id Int
+  city    City   @relation(fields: [city_id], references: [id])
+
+  @@unique([city_id, name])
+}
+
 model Contractor {
   id                  Int          @id @default(autoincrement())
   username            String?      @unique
@@ -31,10 +64,30 @@ model Manhole {
   // unguessable value actually encoded in the printed QR — generated
   // server-side only, never client-supplied.
   qr_token   String       @unique
+  // Free-text ward label, unrelated to the Ward model above — see Ward's
+  // comment for why the two aren't linked (yet).
   ward       String
+  // Every manhole belongs to exactly one city. Required (not nullable): the
+  // app is Mumbai-only today, so this is always the single seeded City row,
+  // but every manhole having a real city_id from day one is what makes
+  // adding a second city later a data change instead of a migration.
+  //
+  // @default(1) — not a generic Prisma default, specifically "Mumbai's id,
+  // which is always 1 because it's the only city that has ever existed in
+  // this schema" (both the migration that added this column and seed.js
+  // create it first/only). This is what lets every existing
+  // prisma.manhole.create() call across the test suite keep working
+  // unmodified instead of needing city_id threaded through ~10 files for a
+  // single-city app. Remove this default (and make callers pass city_id
+  // explicitly) when a second city is actually introduced — a hardcoded "1"
+  // stops being a safe assumption at that point.
+  city_id    Int          @default(1)
+  city       City         @relation(fields: [city_id], references: [id])
   lat        Float
   lng        Float
   workOrders WorkOrder[]
+
+  @@index([city_id])
 }
 
 model Supervisor {

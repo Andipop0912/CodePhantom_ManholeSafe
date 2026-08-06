@@ -18,6 +18,18 @@ async function main() {
     },
   });
 
+  // Single city, scoped to Mumbai for now — every Manhole/Ward row below
+  // hangs off this one City id. Upserted on the unique `code`, not created
+  // blindly: the migration that added this table already inserted this
+  // exact row (Manhole.city_id needed a real row to default against at
+  // migration time — see that migration's comment), so this is normally an
+  // update-in-place, not a create.
+  const mumbai = await prisma.city.upsert({
+    where: { code: 'MMC' },
+    update: { name: 'Mumbai' },
+    create: { name: 'Mumbai', code: 'MMC' },
+  });
+
   const contractorSeed = [
     {
       username: 'contractor_alpha',
@@ -107,7 +119,21 @@ async function main() {
     }
   }
 
+  // Ward rows are new (see Ward's schema comment — this table didn't exist
+  // before) and, for now, purely a reference list of "these wards belong to
+  // Mumbai" — Manhole.ward stays the free-text label it always was, not a
+  // relation to these rows. wardNames is kept as the loop source so the
+  // final console.log below (and everything that read wardNames before)
+  // still lines up with what actually got seeded.
   const wardNames = ['Ward A', 'Ward B', 'Ward C', 'Ward D', 'Ward E', 'Ward F'];
+  for (const name of wardNames) {
+    await prisma.ward.upsert({
+      where: { city_id_name: { city_id: mumbai.id, name } },
+      update: {},
+      create: { name, city_id: mumbai.id },
+    });
+  }
+
   const manholes = [
     { qr_code_id: 'MH-7782', ward: 'Ward A', lat: 19.076, lng: 72.8777 },
     { qr_code_id: 'MH-9921', ward: 'Ward B', lat: 19.08, lng: 72.88 },
@@ -136,11 +162,12 @@ async function main() {
     // printed onto physical tags.
     const record = await prisma.manhole.upsert({
       where: { qr_code_id: mh.qr_code_id },
-      update: { ward: mh.ward, lat: mh.lat, lng: mh.lng },
+      update: { ward: mh.ward, lat: mh.lat, lng: mh.lng, city_id: mumbai.id },
       create: {
         qr_code_id: mh.qr_code_id,
         qr_token: crypto.randomBytes(24).toString('hex'),
         ward: mh.ward,
+        city_id: mumbai.id,
         lat: mh.lat,
         lng: mh.lng,
       },
@@ -230,6 +257,7 @@ async function main() {
   }
 
   console.log('Seeding finished.');
+  console.log('City:', `${mumbai.name} (${mumbai.code})`);
   console.log('Ward data:', wardNames.join(', '));
   console.log('Contractors seeded:', Object.keys(contractors).join(', '));
   console.log('Supervisors seeded:', supervisors.map((s) => s.phone).join(', '));
