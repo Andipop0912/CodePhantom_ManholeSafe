@@ -69,7 +69,7 @@ exports as a printable PDF (GPS, PPE confidence, photos, SMS log, resolution). M
 admin resolution records who and when (`resolved_by_admin_id`, `resolved_at`), never
 anonymous.
 
-**Test coverage** — 41 backend tests across 9 Jest suites (state machine, PPE
+**Test coverage** — 42 backend tests across 9 Jest suites (state machine, PPE
 confidence semantics, entry/exit independence, resolve audit, safety-rule guards,
 per-work-order timer, work order claim model including a real concurrent-request race
 test) + 11 PPE golden-image pytest tests against the real local model.
@@ -332,6 +332,23 @@ foreign key.
   claiming/opening the permit, which is always the correct person to check against
   under this model.
 
+> **A bug this change introduced and then caught before shipping:** `timerJob.js`
+> (escalation SMS) and `pdfExportService.js` (compliance PDF) both still queried the
+> *legacy* `workOrder.supervisor` relation and read `.phone`/`.name` off it directly.
+> Under the claim model that relation is never populated for a new work order — so
+> both would have thrown a `TypeError` on `null` the first time an L1/L2 escalation
+> fired or a PDF was exported for any claim-model permit. The cron job's own
+> `try/catch` would have swallowed the escalation crash silently — no error surfaced
+> to a user, no escalation SMS ever sent. Caught by grepping the whole backend for the
+> legacy relation after the schema change (not by a failing test — nothing exercised
+> that code path), fixed by switching both to `workOrder.claimedBy`, and locked in with
+> a regression test (`workOrderClaim.test.js`) that queries a real claimed permit the
+> exact way `timerJob.js` does and asserts `claimedBy.phone`/`.name` resolve. Worth
+> remembering as a general lesson for this codebase: renaming/relaxing a relation used
+> in one service's authorization logic doesn't guarantee every *other* place reading
+> that same relation for display purposes gets updated in step — grep for the old name
+> everywhere, not just in the file you're editing.
+
 ---
 
 ## 4. Core safety flow, step by step
@@ -468,16 +485,21 @@ photographed or reused QR sticker is therefore harmless by itself — it identif
 manhole, nothing more.
 
 The real authorization only happens when a permit is actually opened or exited
-(`permitService.authorizeManholeForWorkOrder`), and runs three checks in this exact
-order:
+(`permitService.authorizeManholeForWorkOrder`), and runs a fixed sequence of checks —
+see [Work order claim model](#work-order-claim-model) for the full claim/ownership
+logic, which is the check that replaced a simple "does this supervisor own this work
+order" comparison:
 
 1. Does the scanned token resolve to a known manhole?
 2. Does the **logged-in** supervisor (from their JWT, never trusted from the request
-   body) own the work order being acted on?
+   body) belong to the same contractor as the work order?
 3. Does that manhole match the work order's actually-assigned manhole?
+4. Is the work order unclaimed (eligible to be claimed right now) or already claimed by
+   this exact supervisor? A work order claimed by someone else is rejected outright,
+   even for a colleague at the same contractor.
 
 A QR photo alone satisfies check 1. It grants nothing without also matching a specific
-supervisor's own active work order.
+contractor's manhole and either claiming or already owning that work order's permit.
 
 ### Worker confirmation tokens
 
@@ -754,7 +776,7 @@ required; "public" means no auth header needed (still rate-limited where noted).
 | Method & path | Role | Purpose |
 |---|---|---|
 | `GET /manhole/:manholeId` | admin | Download one printable SVG QR label |
-| `GET /bulk` | admin | Download a ZIP of every manhole's QR label |
+| `GET /bulk` | admin | Download a ZIP of every manhole's QR label, or just one ward's via `?ward=` — filename reflects the scope (`manhole-qr-labels-Ward-A.zip` vs. `manhole-qr-labels.zip`) |
 
 ### Compliance export — `/api/admin/permits`
 | Method & path | Role | Purpose |
@@ -788,21 +810,105 @@ required; "public" means no auth header needed (still rate-limited where noted).
 
 ## 10. Frontend surfaces
 
-- **Login** (`/login`) — one form, a role toggle (admin / supervisor / contractor).
-- **Admin** (`/admin/*`, desktop) — live permit ledger with filters and pagination,
-  4-chart analytics row (status breakdown, GPS risk meter with drill-down, close-time
-  trend, per-contractor risk table), work order creation, QR label generation +
-  per-manhole GPS calibration, and a permit detail slide-over (timeline, GPS readout,
-  PPE detection result, photos, SMS history, manual-resolve form).
-- **Supervisor** (`/supervisor/*`, **mobile-only** — desktop browsers are shown a
-  redirect message, since the flow needs a real camera and GPS) — today's assigned work
-  orders, and the step-by-step open/exit flow: scan → GPS → photo → (worker phone, open
-  only) → submit.
-- **Contractor** (`/contractor/*`, desktop) — own profile, supervisor roster management
-  (add/edit/deactivate), read-only view of assigned work orders.
-- **Worker confirmation** (`/confirm/:token`, public, no login) — opened from the exit
-  SMS on any device. Shows a fact block, one button ("I'm Safe"), and distinct messages
-  for already-confirmed / expired / invalid links.
+Four logged-in roles share one router (`App.jsx`) via a `<Protected role="...">` wrapper
+that redirects to `/login` if the stored role doesn't match, plus three public,
+no-login pages reached only from an SMS link or a printed QR.
+
+### Login (`/login`)
+One form, a role toggle (admin / supervisor / contractor). No public self-registration
+anywhere in the app — every account is seeded or created by an admin/contractor.
+
+### Admin (`/admin/*`, desktop-oriented)
+- **Ledger** (`AdminLedger.jsx`, the index route) — the live control room:
+  - 4 stat tiles (permits open, escalations now, average close time, unconfirmed count).
+  - 4-chart analytics row, all hand-rolled SVG reading data already in memory (no extra
+    requests): status breakdown, a GPS risk meter with drill-down into flagged permits,
+    a close-time trend line, and a per-contractor risk breakdown table.
+  - The permit table itself: filterable by status, ward, contractor, and manhole ID
+    (all combinable), paginated, auto-refreshing every 15s, with a one-click "Reset
+    filters" button that only appears once a filter is actually active. Status shows as
+    a plain-language badge (icon + label + color, never color alone — see
+    `StatusBadge.jsx`) with a one-line inline explainer under `unconfirmed`/`escalated`
+    rows so an admin doesn't have to open the detail view just to learn why a row is in
+    that state. The "Claimed by" column shows the claiming supervisor's name, or
+    "Unclaimed" — see [Work order claim model](#work-order-claim-model).
+  - Clicking a row opens the **permit detail slide-over** (`PermitDetail.jsx`): full
+    timeline, GPS readout (entry/exit/worker-confirm coordinates and mismatch
+    distances), PPE detection result with per-class confidence, embedded photos, full
+    SMS history, escalation-acknowledgement status, "Claimed by: [name] at [time]" (or
+    "Unclaimed — awaiting a supervisor"), the manual-resolve form for stuck permits, and
+    an **Export PDF** button.
+- **Create work order** (`AdminWorkOrderCreate.jsx`, `/admin/work-orders/new`) — ward →
+  manhole (manholes load scoped to the selected ward, never a flat dropdown of hundreds)
+  → contractor → sub-contractor (auto-filled from the contractor, editable) → scheduled
+  time → estimated end time (optional). No supervisor field — see
+  [Work order claim model](#work-order-claim-model).
+- **QR codes** (`AdminQrCodes.jsx`, `/admin/qr-codes`) — manhole/QR-label management for
+  potentially hundreds of manholes:
+  - Grouped by ward with a numeric-aware sort within each group (`MH-2` before `MH-10`,
+    not string order), when no filter is active.
+  - A ward filter dropdown and a manhole-ID search box, either of which switches to a
+    flat, sorted, filtered list instead of the grouped view.
+  - Every list — grouped or flat — is **windowed**: only 30 rows render at a time, with
+    a "Show N more" button, so a ward with hundreds of manholes never renders all of
+    them into the DOM at once.
+  - Per-manhole single-label download, and a bulk ZIP download that **respects the
+    active ward filter** — "print just this ward's labels" is a first-class action, not
+    all-or-nothing.
+  - Per-manhole GPS calibration (lat/lng inputs, or "Use my current location") — manhole
+    coordinates come from seed data and never change on their own, so this is how an
+    admin points a manhole at its real physical location instead of a fictional
+    seeded one.
+
+### Supervisor (`/supervisor/*`, **mobile-only** — desktop browsers see a redirect
+message, since the flow needs a real camera and GPS)
+- **Today** (`SupervisorToday.jsx`, the index route) — jobs this supervisor has already
+  claimed, plus unclaimed jobs available at their own contractor (see
+  [Work order claim model](#work-order-claim-model)). An unclaimed pending job is
+  visibly labeled ("Unclaimed — scanning to open it claims it for you") and its button
+  reads "Claim & open permit" instead of just "Open permit," so the action's side effect
+  is never a surprise.
+- **Open/exit flow** (`SupervisorPermitFlow.jsx`, `/supervisor/open/:id` and
+  `/supervisor/exit/:id`) — scan → GPS → photo → (worker phone, open only) → submit,
+  with:
+  - A persistent "Step X of Y" indicator so a supervisor mid-flow, one-handed and
+    under time pressure, never has to guess how much is left.
+  - The four primary actions (Scan / Take Photo / Open Permit / Log Exit) sized to a
+    60px+ tap target — larger than the app's normal touch-target minimum, since this is
+    used one-handed, often in poor light or with gloves.
+  - A visible spinner (not just static "Submitting…" text) on the submit button while a
+    request is in flight.
+  - Technical/network error strings routed through a plain-language mapper
+    (`utils/errorMessages.js`) before being shown, rather than a raw backend or fetch
+    error.
+  - A live countdown to the real, server-computed L1 escalation deadline (see
+    [Per-work-order escalation timer](#per-work-order-escalation-timer)), labeled
+    "· job-specific timer" when the work order has its own `estimated_end_time` driving
+    it, so the countdown doesn't look like a generic one-size-fits-all timer.
+
+### Contractor (`/contractor/*`, desktop)
+`ContractorDashboard.jsx` — own profile, supervisor roster management (add / edit /
+deactivate, with inline field-level validation on the add/edit form — a field-level
+message on blur, not a rejected-submit banner with no context), and a read-only list of
+the contractor's own work orders showing "Claimed by: [name]" or "Unclaimed — awaiting a
+supervisor."
+
+### Public, no-login pages
+- **Worker confirmation** (`/confirm/:token`, `WorkerConfirm.jsx`) — opened from the exit
+  SMS on any device, on the app's light theme regardless of the rest of the app's
+  default (a one-shot page on an unknown device reads better on a plain light
+  background). The "I'm Safe" button is sized well past the app's normal button size
+  (76px, larger font) so it's unmistakably the dominant thing on the page — this single
+  tap is the entire reason the page exists. Distinct messages for already-confirmed,
+  expired, and invalid links; GPS capture is attempted but never blocks confirmation.
+- **QR scan landing** (`/scan/:qr_token`, `ScanResolve.jsx`) — reached when a phone's
+  camera app opens the QR's link directly instead of going through the in-app scanner.
+  Pure identity lookup: shows which manhole the code belongs to, explicitly does **not**
+  open or close anything, and offers a sign-in link if the visitor isn't logged in.
+- **Escalation acknowledgement** (`/escalation-ack/:level/:token`, `EscalationAck.jsx`) —
+  a single-purpose page that POSTs to the ack endpoint on load and shows the result; see
+  [Escalation acknowledgement](#escalation-acknowledgement) for what tapping it does and
+  doesn't do.
 
 ---
 
@@ -837,7 +943,7 @@ venv\Scripts\uvicorn main:app --port 8000
 ### Tests
 ```bash
 cd backend
-npm test              # jest + supertest, 6 suites / 21 tests
+npm test              # jest + supertest, 9 suites / 42 tests — always mock SMS, regardless of .env
 
 cd ppe-service
 venv\Scripts\pip install -r requirements.txt   # adds pytest + httpx, test-only
@@ -846,21 +952,45 @@ venv\Scripts\python -m pytest tests/ -v        # 11 tests, real model + real /de
 No frontend test suite (out of scope for the backend-logic test pass this project has
 gone through so far). Backend tests run against the real dev SQLite database and
 create/clean up their own rows, so run them with the backend dev server stopped to
-avoid the escalation job racing the fixtures. Keep SMS in mock mode when running them,
-or every test run attempts real sends.
+avoid the escalation job racing the fixtures.
+
+`tests/jest.setup.js` (wired via `backend/jest.config.js`) forces `MOCK_SMS`/
+`SMS_PROVIDER` to mock **before any test file's own `dotenv.config()` call runs** — dotenv
+never overrides a variable already present in `process.env`, so this wins even against
+a `.env` pointed at a live provider. `npm test` cannot send a real SMS or spend real
+credits, regardless of how `.env` is currently configured.
 
 Note that `Manhole` rows require a `qr_token` (unguessable, `NOT NULL`); test fixtures
 generate one with `crypto.randomBytes(24).toString('hex')`, matching `prisma/seed.js`.
 The suite silently broke once when the `qr_token` split landed and fixtures weren't
 updated — if `manhole.create()` starts failing validation, that's why.
 
-Backend suites: `workOrder.test.js`, `permitLocationMissing.test.js` (pre-existing);
-`ppeDetectionService.test.js` (confidence-null-vs-zero contract, mocked `fetch`);
-`permitPpeIndependence.test.js` (entry/exit scores never overwrite each other);
-`permitResolveAudit.test.js` (resolve audit trail persists and reads back);
-`permitStateMachine.test.js` (full lifecycle + both branch transitions — see the note
-in that file on why `timerJob.js`'s cron closure is exercised via its own DB writes
-rather than invoked directly, since it isn't exported as a separate unit).
+Backend suites (`backend/tests/`):
+- `workOrder.test.js` — work order CRUD via the real HTTP layer (create, list, get,
+  update, delete, duplicate-active-manhole rejection, and that a stray `supervisor_id`
+  in the create payload is now rejected by validation).
+- `permitLocationMissing.test.js` — GPS-missing flagging on permit open.
+- `ppeDetectionService.test.js` — confidence-null-vs-zero contract, mocked `fetch`.
+- `permitPpeIndependence.test.js` — entry/exit PPE scores never overwrite each other.
+- `permitResolveAudit.test.js` — manual-resolve audit trail persists and reads back.
+- `permitSafetyRules.test.js` — the four safety-rule guards: no self-number worker
+  phone, no duplicate open permit per worker, exit photo optional, worker's own GPS
+  recorded independently at confirmation.
+- `permitStateMachine.test.js` — full lifecycle + both escalation branches (see the
+  note in that file on why `timerJob.js`'s cron closure is exercised via its own DB
+  writes rather than invoked directly, since it isn't exported as a separate unit).
+- `perJobTimer.test.js` — `getEffectiveL1Deadline` unit tests (derived vs. global-default
+  vs. nonsensical-estimate fallback) plus an end-to-end check that a real `openPermit` →
+  `getPermitByWorkOrder` round trip exposes the correct deadline either way.
+- `workOrderClaim.test.js` — the claim model: normal single-supervisor path, two
+  *concurrent* claim attempts on the same work order (both at the
+  `workOrderService.attemptClaim` level and through real concurrent `openPermit` HTTP-adjacent
+  calls — exactly one wins each time), cross-contractor rejection, a same-contractor
+  non-claimer locked out of every later action including exit, exiting an unclaimed
+  work order not claiming it as a side effect, and a regression test that exercises
+  `timerJob.js`'s exact escalation-SMS query shape end-to-end (this last one exists
+  because a real bug slipped through here once — see the note in
+  [Work order claim model](#work-order-claim-model)).
 
 PPE service suite (`ppe-service/tests/test_golden_images.py`) is new — nothing existed
 there before. **Known limitation, documented in `ppe-service/tests/README.md`:** the 5
@@ -877,7 +1007,22 @@ The confirmation link needs to be reachable from outside your machine:
 ngrok http 3000
 ```
 then set `FRONTEND_URL` and `CORS_ORIGIN` in `backend/.env` to the ngrok URL, and
-restart the backend.
+restart the backend (`nodemon` watches `.js`/`.json` only, not `.env` — a changed env
+var needs a manual restart, not just a save).
+
+> **If `ngrok` on PATH errors with `stdin is not a tty`:** that's the npm `ngrok`
+> wrapper package's shell script, not the real ngrok CLI, and it doesn't behave
+> correctly outside an interactive terminal. The actual binary is bundled inside that
+> same package — call it directly:
+> ```bash
+> "path/to/node_modules/ngrok/bin/ngrok.exe" http 3000 --url=your-reserved-domain.ngrok-free.dev
+> ```
+> (`--url` is the current flag; `--domain` still works but is deprecated.) A free
+> reserved domain stays stable across tunnel restarts as long as you always pass it.
+
+Since SMS defaults to mock (see [SMS integration](#8-sms-integration)), none of this is
+needed for local development or for running the test suite — only for an actual
+live-phone rehearsal.
 
 ---
 
@@ -899,69 +1044,46 @@ All in `backend/.env`:
 | `LOCATION_THRESHOLD_METERS` | Distance beyond which GPS is flagged as a mismatch |
 | `DEMO_MODE` | Short timers for a live pitch vs. real operating durations |
 | `CONFIRM_WINDOW_SECONDS` | Optional override of the worker confirmation window |
+| `L1_BUFFER_MINUTES` | Optional override of the grace period added to a work order's own `estimated_end_time` when deriving its L1 deadline (default 15 min prod / scaled down in demo — see [Per-work-order escalation timer](#per-work-order-escalation-timer)) |
 | `PPE_SERVICE_URL` | Where the local PPE detection service is running |
 | `PPE_CONFIDENCE_THRESHOLD` | Optional override of the PPE detection threshold (default `0.15`) |
 
 > `backend/.env` is gitignored and has never been committed — the live Fast2SMS key
 > exists only in the local working copy, not in git history. Keep it that way.
+>
+> The Jest test suite ignores whatever `MOCK_SMS`/`SMS_PROVIDER` are set to here — see
+> [Running the project → Tests](#11-running-the-project) for why `npm test` is always
+> safe to run regardless of this file's current SMS configuration.
 
 ---
 
 ## 13. Seeded demo accounts
 
-All passwords: `password123`.
+All passwords: `password123`. Seeded by `backend/prisma/seed.js`, re-runnable any time
+with `npx prisma db seed` (upserts, safe to run repeatedly).
 
-| Role | Identifier |
-|---|---|
-| Admin | `admin` |
-| Supervisor (John Doe — the SMS-verified test number) | `+919321814739` |
-| Supervisor (others) | see `backend/prisma/seed.js` |
-| Contractors | `contractor_alpha`, `contractor_omega`, `contractor_metro`, `contractor_nova` |
+| Role | Login | Notes |
+|---|---|---|
+| Admin | `admin` | Username-based login |
+| Contractor | `contractor_alpha` | Alpha Construction Ltd / Beta Services |
+| Contractor | `contractor_omega` | Omega Infrastructure / Northline Contracting |
+| Contractor | `contractor_metro` | Metro Safety Works / Urban Utilities Group |
+| Contractor | `contractor_nova` | Nova Public Works / Civic Link Partners |
+| Supervisor | `+919321814739` | John Doe, contractor_alpha — the one Fast2SMS-verified test number, so escalation SMS (which goes to the claiming supervisor's own phone) lands somewhere real if `MOCK_SMS=false` |
+| Supervisor | `+919876543211` | Jane Smith, contractor_omega |
+| Supervisor | `+919876543212` | Rahul Mehta, contractor_metro |
+| Supervisor | `+919876543213` | Aditi Patil, contractor_alpha |
+| Supervisor | `+919876543214` | Vikram Shah, contractor_omega |
+| Supervisor | `+919876543215` | Nilesh Rao, contractor_nova |
 
----
-
-## 13a. What Changed in This Pass (Latest Feature Build)
-
-### Schema & Database
-- Added 8 new columns to `PermitEntry` for escalation acknowledgement: `l1_ack_token`, `l1_ack_used`, `l1_acked_by`, `l1_acked_at` (+ matching `l2_*` set)
-- Migration `20260803001500_add_escalation_ack_tokens` deployed successfully
-- Re-seeded demo data (4 contractors, 6 supervisors, 17 manholes, 4 work orders) after test cleanup
-
-### Backend Services & Routes
-- **PDF Export:** New service `src/services/pdfExportService.js` + controller `permitController.exportPermitPdf` + route `GET /api/admin/permits/:id/export-pdf`
-- **Escalation Ack:** New public route `POST /api/public/escalation/:level/ack/:token` + service `publicService.acknowledgeEscalation`
-- **Timer Job:** Updated `src/jobs/timerJob.js` to generate L1 and L2 ack tokens, embed ack links in escalation SMS
-- **SMS Templates:** Updated `src/services/smsService.js` to accept `ack_link` in context for escalation messages
-- **Permit Service:** Updated `getPermitByWorkOrder` to expose all 8 new ack fields in API response
-
-### Frontend Pages & Components
-- **PDF Export Button:** Added to `PermitDetail.jsx` detail view
-- **Escalation Ack Page:** New `src/pages/EscalationAck.jsx` — single-action page that POSTs to ack endpoint on load
-- **Escalation Ack Indicator:** New `EscalationAckDot` component in `AdminLedger.jsx` — red dot (sent, not acked) / green dot (acknowledged) next to status badge
-- **Ack Detail Section:** Added to `PermitDetail.jsx` — shows "Acknowledged by [role] · [time]" when ack was used
-- **API Wrapper:** New `api.acknowledgeEscalation()` and `api.exportPermitPdf()` in `frontend/src/api.js`
-- **Router:** Added `/escalation-ack/:level/:token` route in `App.jsx`
-
-### Test Coverage (13 new Jest + 11 new pytest)
-- `backend/tests/ppeDetectionService.test.js` — 5 tests on confidence semantics
-- `backend/tests/permitPpeIndependence.test.js` — 2 tests on entry/exit isolation
-- `backend/tests/permitResolveAudit.test.js` — 2 tests on admin audit trail
-- `backend/tests/permitStateMachine.test.js` — 4 tests on full lifecycle + escalation branches
-- `ppe-service/tests/test_golden_images.py` — 11 tests with 5 PPE + 5 non-PPE real/synthetic images
-
-### Dependencies
-- Backend: Added `pdfkit` for PDF generation
-- PPE Service: Added `pytest`, `httpx` (test-only, in requirements.txt)
-
-### Documentation
-- Updated tech stack table to list `pdfkit`
-- Added data model references to escalation ack fields
-- Added full "Escalation acknowledgement" security section
-- Added "8a. PDF compliance export" subsection
-- Added compliance export and escalation ack to API reference table
-- Updated test instructions with new suites and counts
-- Added limitations notes on ack token expiry, PDF page guards, frontend test gap
-- Added "Quick Start" script at the top for immediate runability
+Also seeded: 6 wards (Ward A–F), 17 manholes (fictional Mumbai-area coordinates — see
+[Known limitations](#14-known-limitations--things-left-advisory-on-purpose)), and 4 work
+orders spanning each status (`pending`/`in_progress`/`completed`, one each, plus a
+second `pending`) — the `in_progress`/`completed` ones are seeded as already claimed by
+their intended supervisor, consistent with the claim model's own invariant that only a
+claimed work order can be in progress (see
+[Work order claim model](#work-order-claim-model)); the `pending` ones are seeded
+genuinely unclaimed, to demonstrate what "available to claim" looks like.
 
 ---
 
@@ -1018,10 +1140,11 @@ All passwords: `password123`.
   will simply flow onto more pages via pdfkit's automatic pagination — untested at
   scale, but not expected to be a real problem given how few SMS types exist per
   permit.
-- **The frontend has no automated test coverage.** The backend test pass added 13 new
-  Jest tests and an 11-test PPE golden-image suite; the frontend (including the new PDF
-  export button and escalation-ack page) is verified manually only, consistent with
-  this project's test-coverage pass having been explicitly scoped to backend logic.
+- **The frontend has no automated test coverage.** All 42 backend Jest tests + 11 PPE
+  golden-image tests exercise backend logic and the real model; every frontend page and
+  flow (including the claim-model UI, the PDF export button, and the escalation-ack
+  page) is verified manually only. Every feature pass on this project so far has been
+  explicitly scoped to backend logic for its automated tests.
 - **The PPE golden-image suite's 11 passing tests prove less than the count implies.**
   5 of those are crop/rotate/brightness/downscale variants of one real verified photo,
   not five independently-sourced scenes (documented in `ppe-service/tests/README.md`).
