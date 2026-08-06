@@ -3,6 +3,15 @@ const logger = require('../../../config/logger');
 
 const FAST2SMS_URL = 'https://www.fast2sms.com/dev/bulkV2';
 
+// Any character outside the GSM-7 range (which covers plain ASCII English)
+// means the message needs Fast2SMS's "unicode" language mode — sending
+// Devanagari (or any other non-GSM-7 script) under "english" gets
+// mis-encoded or rejected by the carrier. Detected from the message content
+// itself rather than the message_type, so this stays correct automatically
+// regardless of which templates are English vs. translated, without
+// smsService.js needing to know or declare anything about encoding.
+const isAsciiOnly = (text) => /^[\x00-\x7F]*$/.test(text);
+
 class Fast2SmsProvider extends SmsProviderInterface {
   constructor() {
     super();
@@ -32,7 +41,7 @@ class Fast2SmsProvider extends SmsProviderInterface {
         body: JSON.stringify({
           route: this.route,
           message,
-          language: 'english',
+          language: isAsciiOnly(message) ? 'english' : 'unicode',
           flash: 0,
           numbers,
         }),

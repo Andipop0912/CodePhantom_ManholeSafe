@@ -164,6 +164,15 @@ export default function AdminLedger() {
     return counts;
   }, [workOrders, permits]);
 
+  // Not a status bucket — never_entered is an orthogonal flag a still-`pending`
+  // work order can carry (nobody ever scanned in within the grace period), not
+  // a mutually-exclusive state, so it doesn't belong inside statusCounts'
+  // part-to-whole breakdown above. Surfaced as its own count instead.
+  const neverEnteredCount = useMemo(
+    () => workOrders.filter((wo) => wo.never_entered).length,
+    [workOrders]
+  );
+
   const gpsStats = useMemo(() => {
     const withGps = Object.values(permits).filter((p) => p.entry_lat != null || p.exit_lat != null || p.location_missing);
     const mismatchCount = withGps.filter((p) => p.location_mismatch).length;
@@ -202,7 +211,7 @@ export default function AdminLedger() {
     const map = {};
     workOrders.forEach((wo) => {
       const name = wo.contractor?.name || 'Unknown';
-      if (!map[name]) map[name] = { name, total: 0, risky: 0 };
+      if (!map[name]) map[name] = { id: wo.contractor?.id ?? null, name, total: 0, risky: 0 };
       map[name].total += 1;
       const liveStatus = permits[wo.id]?.status || wo.status;
       if (['escalated', 'unconfirmed'].includes(liveStatus)) map[name].risky += 1;
@@ -224,6 +233,7 @@ export default function AdminLedger() {
         <StatTile label="Escalations now" value={escalationsNow} accentColor="var(--status-critical)" />
         <StatTile label="Avg close time" value={`${averageCloseMinutes} min`} accentColor="var(--series-4)" />
         <StatTile label="Unconfirmed" value={unconfirmed} accentColor="var(--status-warning)" />
+        <StatTile label="Never entered" value={neverEnteredCount} accentColor="var(--status-serious)" />
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>

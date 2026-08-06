@@ -160,6 +160,15 @@ export const api = {
   exportPermitPdf: (permitId, filenameHint) =>
     downloadBlob(`/admin/permits/${permitId}/export-pdf`, filenameHint || `permit-${permitId}-audit-trail.pdf`),
 
+  // Contractor compliance score + certificate — see complianceScoreService.js
+  // for the formula this is built on.
+  getContractorComplianceScore: (contractorId) => request(`/admin/contractors/${contractorId}/compliance-score`),
+  exportComplianceCertificate: (contractorId, filenameHint) =>
+    downloadBlob(
+      `/admin/contractors/${contractorId}/compliance-certificate`,
+      filenameHint || `compliance-certificate-${contractorId}.pdf`
+    ),
+
   // Public
   getPermitPreview: (token) => request(`/public/permit/confirm/${token}`, { method: 'GET', auth: false }),
   // `coords` is the worker's own device location at confirmation time, and is

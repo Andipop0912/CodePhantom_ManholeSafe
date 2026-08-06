@@ -10,6 +10,7 @@ const scanRoute = require('./scanRoute');
 const qrRoute = require('./qrRoute');
 const auth = require('../middlewares/auth');
 const permitController = require('../controllers/permitController');
+const complianceController = require('../controllers/complianceController');
 
 const router = express.Router();
 
@@ -26,6 +27,17 @@ router.use('/admin/qr', qrRoute);
 // resolution), for a contractor or inspector who needs the paper trail
 // outside the live dashboard.
 router.get('/admin/permits/:id/export-pdf', auth(['admin']), permitController.exportPermitPdf);
+
+// Contractor compliance: a score derived from that contractor's permit/work-
+// order history (see complianceScoreService.js for the formula), plus a
+// printable one-page certificate summarizing it — the same pattern as the
+// per-permit PDF export above, one level up (contractor, not permit).
+router.get('/admin/contractors/:id/compliance-score', auth(['admin']), complianceController.getComplianceScore);
+router.get(
+  '/admin/contractors/:id/compliance-certificate',
+  auth(['admin']),
+  complianceController.exportComplianceCertificate
+);
 
 router.get('/reference/contractors', auth(['admin', 'supervisor']), async (req, res, next) => {
   try {

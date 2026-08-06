@@ -86,6 +86,14 @@ model WorkOrder {
   scheduled_time     DateTime
   estimated_end_time DateTime?
   status             String       @default("pending") // pending, in_progress, completed
+  // Set by timerJob.js once scheduled_time + a grace period has passed with
+  // no PermitEntry ever created for this work order (nobody ever scanned in)
+  // — a distinct failure mode from an escalation, which requires a permit to
+  // already be open. Follows the same one-way, idempotent-by-flag-check
+  // pattern as everything else the timer job sets: never cleared once true,
+  // and the detection query itself excludes already-flagged rows so it can
+  // never double-log or double-set. See timerJob.detectNeverEntered.
+  never_entered      Boolean      @default(false)
   payment_status     String       @default("pending") // pending, paid
   created_at         DateTime     @default(now())
 
@@ -100,6 +108,8 @@ model WorkOrder {
   // jobs available to my contractor" (see workOrderService.getWorkOrdersForSupervisor).
   @@index([claimed_by_supervisor_id])
   @@index([contractor_id, status])
+  // timerJob.detectNeverEntered polls by (status, never_entered) every tick.
+  @@index([status, never_entered])
 }
 
 model PermitEntry {

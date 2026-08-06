@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const smsService = require('../services/smsService');
 const logger = require('../config/logger');
 const prisma = require('../config/db');
-const { getL2TimerMs, getEffectiveL1Deadline } = require('../config/timers');
+const { getL1TimerMs, getL2TimerMs, getEffectiveL1Deadline } = require('../config/timers');
 
 // Same frontend-URL-cleanup pattern permitService.js uses for the worker
 // confirmation link.
@@ -51,6 +51,53 @@ const mapsLink = (manhole) =>
     ? `https://maps.google.com/?q=${manhole.lat},${manhole.lng}`
     : null;
 
+// Flags work orders nobody ever scanned in for. Distinct from the escalation
+// ladder below, which only ever runs against permits that already exist — a
+// work order with no PermitEntry at all is a different failure mode (no one
+// showed up / no one claimed it in time), not a permit stuck mid-flow.
+//
+// Grace period reuses the existing L1 timer (getL1TimerMs) rather than a new
+// constant — it's already demo/prod-scaled and already means "how long is
+// too long to leave something unattended" everywhere else in this file, so a
+// second, separately-tuned duration for the same kind of judgment would just
+// be one more number to keep in sync for no real benefit.
+//
+// Idempotent by construction: the query itself only ever matches rows where
+// never_entered is still false, so a work order already flagged can never be
+// re-selected, re-logged, or re-written on a later tick — no separate
+// "already processed" check needed, the same pattern smsLogs plays for the
+// escalation ladder above.
+//
+// Exported (not just inlined in the cron closure) so it can be invoked
+// directly — including twice in a row — without waiting on node-cron's
+// schedule, e.g. from a test asserting the flag sets exactly once.
+const detectNeverEntered = async () => {
+  const graceMs = getL1TimerMs();
+  const cutoff = new Date(Date.now() - graceMs);
+
+  const overdueUnentered = await prisma.workOrder.findMany({
+    where: {
+      status: 'pending',
+      never_entered: false,
+      scheduled_time: { lt: cutoff },
+      permitEntry: null,
+    },
+    include: { manhole: true },
+  });
+
+  for (const workOrder of overdueUnentered) {
+    logger.info(
+      `WorkOrder ${workOrder.id} (Manhole ${workOrder.manhole.qr_code_id}) flagged as never entered — scheduled ${workOrder.scheduled_time.toISOString()}, no permit opened.`
+    );
+    await prisma.workOrder.update({
+      where: { id: workOrder.id },
+      data: { never_entered: true },
+    });
+  }
+
+  return overdueUnentered.length;
+};
+
 const startBackgroundJobs = () => {
   logger.info('Starting Background Scheduling Jobs...');
 
@@ -59,6 +106,8 @@ const startBackgroundJobs = () => {
   // worker confirmation deadlines without drifting far behind real time.
   cron.schedule('*/10 * * * * *', async () => {
     try {
+      await detectNeverEntered();
+
       const l2Timer = getL2TimerMs();
 
       const now = new Date();
@@ -215,4 +264,5 @@ const startBackgroundJobs = () => {
 
 module.exports = {
   startBackgroundJobs,
+  detectNeverEntered,
 };

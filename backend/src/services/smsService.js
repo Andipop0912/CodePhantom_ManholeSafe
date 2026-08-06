@@ -7,11 +7,19 @@ const sendSMS = async (permit_entry_id, phone, message_type, context) => {
     let messageBody = '';
 
     switch (message_type) {
+      // Worker-facing messages only — entry (duty-of-care) and exit (carries
+      // the confirmation link) are the two SMS a worker themself receives
+      // and is expected to read/act on, so these are in Hindi. Everything
+      // else below (supervisor/nodal escalation alerts, the family alert)
+      // stays English on purpose — those go to operational roles, not the
+      // worker. Same structure/placeholders as before: manhole id and the
+      // confirmation link are still interpolated at the same position,
+      // untranslated (an id and a URL aren't language-dependent content).
       case 'entry':
-        messageBody = `Duty of Care: You have entered Manhole ${context.manhole_id}. Stay safe.`;
+        messageBody = `कर्तव्य सूचना: आपने मैनहोल ${context.manhole_id} में प्रवेश किया है। सुरक्षित रहें।`;
         break;
       case 'exit':
-        messageBody = `Please confirm your exit from Manhole ${context.manhole_id} using this link: ${context.link}`;
+        messageBody = `कृपया इस लिंक का उपयोग करके मैनहोल ${context.manhole_id} से अपनी निकासी की पुष्टि करें: ${context.link}`;
         break;
       case 'reminder':
         messageBody = `REMINDER: You have been in Manhole ${context.manhole_id} for a while. Please exit safely soon.`;
