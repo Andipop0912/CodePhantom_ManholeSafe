@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const prisma = require('../src/config/db');
 const permitService = require('../src/services/permitService');
 const ppeDetectionService = require('../src/services/ppeDetectionService');
-const { getEffectiveL1Deadline, getL1TimerMs, getL1BufferMs } = require('../src/config/timers');
+const { getEffectiveL1Deadline, getL1TimerMs, getL1BufferMs, getL1MaxMs } = require('../src/config/timers');
 
 // getEffectiveL1Deadline is the single function both timerJob.js (deciding
 // whether to escalate) and permitService.getPermitByWorkOrder (exposing the
@@ -11,16 +11,25 @@ const { getEffectiveL1Deadline, getL1TimerMs, getL1BufferMs } = require('../src/
 // same approach permitStateMachine.test.js uses for the rest of the state
 // machine.
 describe('per-work-order L1 escalation timer', () => {
-  test('derives the L1 deadline from estimated_end_time + buffer when the work order has one', () => {
+  test('derives the L1 deadline from estimated_end_time + buffer when the work order has one, within the cap', () => {
     const entryTime = new Date('2026-01-01T10:00:00.000Z');
-    const estimatedEndTime = new Date('2026-01-01T12:00:00.000Z'); // 2h job
+    const estimatedEndTime = new Date('2026-01-01T10:20:00.000Z'); // 20min job, buffer keeps it under the cap
 
     const deadline = getEffectiveL1Deadline(entryTime, estimatedEndTime);
 
     expect(deadline.getTime()).toBe(estimatedEndTime.getTime() + getL1BufferMs());
-    // Not the global default — a 2h job's deadline must not collapse onto
+    // Not the global default — a 20min job's deadline must not collapse onto
     // entry_time + the fixed default window.
     expect(deadline.getTime()).not.toBe(entryTime.getTime() + getL1TimerMs());
+  });
+
+  test('caps the derived deadline at entry + getL1MaxMs(), no matter how far out estimated_end_time is', () => {
+    const entryTime = new Date('2026-01-01T10:00:00.000Z');
+    const estimatedEndTime = new Date('2026-01-08T10:00:00.000Z'); // a week out — mistyped or genuinely long
+
+    const deadline = getEffectiveL1Deadline(entryTime, estimatedEndTime);
+
+    expect(deadline.getTime()).toBe(entryTime.getTime() + getL1MaxMs());
   });
 
   test('falls back to the global default when the work order has no estimated_end_time', () => {
