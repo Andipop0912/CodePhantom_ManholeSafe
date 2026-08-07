@@ -10,6 +10,24 @@ const UPLOADS_DIR = path.join(__dirname, '../../uploads');
 const fmt = (d) => (d ? new Date(d).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'Not recorded');
 const pct = (v) => (v == null ? 'Not recorded' : `${Math.round(v * 100)}%`);
 
+// A permit whose PPE check was skipped because NODE_ENV=production (see
+// ppeDetectionService.detectPpe) reads identically to a genuine "not
+// verified" here otherwise: both leave ppe_verified false with no score. On
+// a compliance/audit document specifically, that ambiguity is worse than on
+// the live dashboard — "Not verified" on the official record reads as a
+// finding, when the true fact is that no check was ever attempted.
+// ppe_detection_result is still the raw JSON string at this point (nothing
+// in this file parses it otherwise), so this parses defensively rather than
+// assuming it's well-formed.
+const isPpeSkippedInProduction = (detectionResultJson) => {
+  if (!detectionResultJson) return false;
+  try {
+    return JSON.parse(detectionResultJson)?.model === 'skipped-in-production';
+  } catch {
+    return false;
+  }
+};
+
 // Resolves an entry_photo_path/exit_photo_path ("/uploads/<file>") to the
 // real file on disk, the same way app.js's static /uploads mount does.
 // Returns null (rather than throwing) if the file is missing, since a
@@ -112,7 +130,13 @@ const streamPermitPdf = async (permitId, res) => {
   if (permit.entry_lat != null) {
     row(doc, 'Distance from manhole', `${Math.round(entryDistance)} m${entryDistance > LOCATION_THRESHOLD ? '  [MISMATCH]' : ''}`);
   }
-  row(doc, 'Entry PPE check', `${permit.ppe_verified ? 'Verified' : 'Not verified'} (${pct(permit.ppe_max_confidence)})`);
+  row(
+    doc,
+    'Entry PPE check',
+    isPpeSkippedInProduction(permit.ppe_detection_result)
+      ? 'Disabled in production deployment'
+      : `${permit.ppe_verified ? 'Verified' : 'Not verified'} (${pct(permit.ppe_max_confidence)})`
+  );
   embedPhoto(doc, resolvePhotoPath(permit.entry_photo_path), 'Entry photo');
 
   // --- Exit ---
@@ -123,7 +147,13 @@ const streamPermitPdf = async (permitId, res) => {
     row(doc, 'Distance from manhole', `${Math.round(exitDistance)} m${exitDistance > LOCATION_THRESHOLD ? '  [MISMATCH]' : ''}`);
   }
   if (permit.exit_time) {
-    row(doc, 'Exit PPE check', `${permit.exit_ppe_verified ? 'Verified' : 'Not verified'} (${pct(permit.exit_ppe_max_confidence)})`);
+    row(
+      doc,
+      'Exit PPE check',
+      isPpeSkippedInProduction(permit.exit_ppe_detection_result)
+        ? 'Disabled in production deployment'
+        : `${permit.exit_ppe_verified ? 'Verified' : 'Not verified'} (${pct(permit.exit_ppe_max_confidence)})`
+    );
   }
   row(doc, 'Worker confirmed exit', fmt(permit.worker_confirmed_time));
   embedPhoto(doc, resolvePhotoPath(permit.exit_photo_path), 'Exit photo');

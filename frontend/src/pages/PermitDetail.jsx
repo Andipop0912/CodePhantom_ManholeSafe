@@ -141,6 +141,7 @@ export default function PermitDetail({ workOrder, onClose, onChanged }) {
                   label="Entry PPE"
                   verified={permit.ppe_verified}
                   failed={Boolean(permit.ppe_detection_result?.error)}
+                  skipped={permit.ppe_detection_result?.model === 'skipped-in-production'}
                 />
               )}
               {/* Exit photo (and therefore exit PPE) is optional, so
@@ -152,6 +153,7 @@ export default function PermitDetail({ workOrder, onClose, onChanged }) {
                   label="Exit PPE"
                   verified={permit.exit_ppe_verified}
                   failed={Boolean(permit.exit_ppe_detection_result?.error)}
+                  skipped={permit.exit_ppe_detection_result?.model === 'skipped-in-production'}
                 />
               )}
             </div>
@@ -478,9 +480,24 @@ function PhotoThumb({ label, path }) {
   );
 }
 
-function PpeBadge({ label, verified, failed }) {
-  const color = verified ? 'var(--status-good)' : failed ? 'var(--ink-muted)' : 'var(--status-warning)';
-  const text = verified ? `✓ ${label} verified` : failed ? `⚠ ${label} check failed` : `⚠ ${label} not verified`;
+// `skipped` (the check was deliberately disabled — see
+// ppeDetectionService.detectPpe's NODE_ENV === 'production' short-circuit)
+// is checked before `failed`: both leave `verified` false and carry no
+// score, but they are not the same fact. "Check failed" means the service
+// was reachable-but-erroring or unreachable — something an operator can fix
+// by starting ppe-service. "Skipped" means there was never going to be a
+// check at all in this deployment; showing it as either "not verified" (an
+// implied absence of PPE that was never actually looked for) or "check
+// failed" (implying a fixable outage) would both be misleading.
+function PpeBadge({ label, verified, failed, skipped }) {
+  const color = verified ? 'var(--status-good)' : skipped || failed ? 'var(--ink-muted)' : 'var(--status-warning)';
+  const text = verified
+    ? `✓ ${label} verified`
+    : skipped
+    ? `${label} check disabled (production)`
+    : failed
+    ? `⚠ ${label} check failed`
+    : `⚠ ${label} not verified`;
 
   return <span style={{ color, fontSize: 12.5, fontWeight: 600 }}>{text}</span>;
 }
@@ -490,14 +507,17 @@ function PpeBadge({ label, verified, failed }) {
 // (null = the exit check has no recorded result at all).
 function PpeRows({ verified, maxConfidence, result }) {
   const failed = Boolean(result?.error);
+  // Same distinction as PpeBadge above — see its comment for why "skipped"
+  // (production) and "failed" (service down) are kept as separate states.
+  const skipped = result?.model === 'skipped-in-production';
 
   return (
     <>
       <Row
         label="Status"
         value={
-          <span style={{ color: verified ? 'var(--status-good)' : failed ? 'var(--ink-muted)' : 'var(--status-warning)', fontWeight: 600 }}>
-            {verified ? 'Verified' : failed ? 'Check failed (service unreachable)' : 'Not verified'}
+          <span style={{ color: verified ? 'var(--status-good)' : skipped || failed ? 'var(--ink-muted)' : 'var(--status-warning)', fontWeight: 600 }}>
+            {verified ? 'Verified' : skipped ? 'Disabled in production' : failed ? 'Check failed (service unreachable)' : 'Not verified'}
           </span>
         }
       />

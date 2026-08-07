@@ -22,7 +22,11 @@ at once.
 **PPE detection** — local YOLO-World service, no cloud dependency, tuned for recall over
 precision (advisory only, never blocks). Checked independently at entry and exit; exit
 photo is optional, so a skipped exit check is recorded as "no photo taken," not a false
-negative.
+negative. **Disabled entirely in production** (`NODE_ENV=production`) — there's no
+production deployment of `ppe-service`, so the check short-circuits before ever making a
+network call, and the admin UI/PDF export show a distinct "Disabled in production" state
+rather than conflating it with a genuine "not verified" or an infrastructure "check
+failed." See [PPE detection](#7-ppe-detection-local-yolo-world-service).
 
 **Escalation, in three tiers** — L1 (supervisor) → L2 (nodal officer, same SMS moment as
 the worker's family, with a plain-language PPE summary and a Maps link to the manhole) →
@@ -69,10 +73,38 @@ exports as a printable PDF (GPS, PPE confidence, photos, SMS log, resolution). M
 admin resolution records who and when (`resolved_by_admin_id`, `resolved_at`), never
 anonymous.
 
-**Test coverage** — 42 backend tests across 9 Jest suites (state machine, PPE
+**Contractor compliance score + certificate** — a 0–100 score per contractor
+(`clean / (clean + escalated + unconfirmed + never_entered)`, where "clean" means closed
+with no L1/L2 escalation SMS *ever* sent, checked from history, not a status snapshot)
+plus a one-page PDF certificate, both admin-only. See
+[complianceScoreService.js](#3-data-model) and the "Export Compliance Certificate"
+button on the admin ledger's per-contractor risk table.
+
+**Never-entered detection** — `timerJob.detectNeverEntered` flags a work order
+(`WorkOrder.never_entered`) whose `scheduled_time` plus a grace period has passed with no
+permit ever opened for it — a distinct failure mode from an escalation, which requires a
+permit to already exist. Feeds directly into the compliance score above.
+
+**City/Ward scoping (Mumbai-only for now)** — `Manhole` and the new `Ward` reference
+table both carry a real `city_id`, seeded with exactly one `City` row (Mumbai, code
+`MMC`). The app only operates in one city today, but every manhole having a real
+`city_id` from day one means adding a second city later is a data change, not a schema
+migration. `GET /api/reference/manholes` accepts an optional `?city_id`, composable with
+the existing `?ward` filter.
+
+**Worker-facing SMS is in Hindi.** The entry (duty-of-care) and exit
+(confirmation-link) messages a worker actually receives are in Hindi; every
+operational message (L1 supervisor alert, L2 nodal alert, family alert) stays English,
+since those go to roles that operate the system, not the worker. Fast2SMS's
+`language` parameter is now content-detected (ASCII → `english`, anything else →
+`unicode`) rather than hardcoded, so the translated text actually renders correctly on
+the wire instead of being mis-encoded.
+
+**Test coverage** — 45 backend tests across 12 Jest suites (state machine, PPE
 confidence semantics, entry/exit independence, resolve audit, safety-rule guards,
 per-work-order timer, work order claim model including a real concurrent-request race
-test) + 11 PPE golden-image pytest tests against the real local model.
+test, never-entered detection, contractor compliance score, city scoping) + 11 PPE
+golden-image pytest tests against the real local model.
 
 ---
 
@@ -100,7 +132,7 @@ npm run dev               # :3000, opens in browser
 
 **Test everything locally first:**
 ```bash
-cd backend && npm test                                        # 42 passing (9 suites) — always mock SMS, regardless of .env
+cd backend && npm test                                        # 45 passing (12 suites) — always mock SMS, regardless of .env
 cd ppe-service && ./venv/Scripts/python.exe -m pytest tests/ -v   # 11 passing
 ```
 
@@ -223,14 +255,24 @@ call it ever makes is the one-time model weight download on first start.
 
 ## 3. Data model
 
-Six tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
+Eight tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
 
+- **City** — scaffolding for eventual multi-city support. Exactly one row exists today
+  (Mumbai, code `MMC`, seeded by `seed.js`) — the app is Mumbai-only in practice, but
+  `Manhole` carries a real `city_id` from day one so a second city is a data change
+  later, not a schema migration.
+- **Ward** — a reference table (`name`, `city_id`) seeded with Ward A–F, all linked to
+  Mumbai. **Not** a relation `Manhole.ward` points to — that stays the free-text label it
+  always was (see the schema comment on `Ward` for why the two aren't linked: normalizing
+  every existing ward filter/group-by across the admin UI onto a relation would be a much
+  larger, separate change).
 - **Contractor** — a company doing the work. Has login credentials, a name, and an
   optional sub-contractor name. Owns many supervisors and work orders.
 - **Manhole** — a physical entry point. Has a human-readable `qr_code_id` (e.g.
   `MH-1102`, printed under the QR as a fallback label) and a separate, unguessable
   `qr_token` (the value actually encoded inside the QR — see [Security model](#6-security-model)).
-  Also carries `lat`/`lng`, editable from the admin QR page.
+  Also carries `lat`/`lng` (editable from the admin QR page) and `city_id` (FK → `City`,
+  defaults to Mumbai).
 - **Supervisor** — field staff. Logs in by phone number (unique, doubles as the login
   identifier) and password. Belongs to one contractor. Can be soft-deactivated
   (`is_active`) without deleting history.
@@ -243,6 +285,9 @@ Six tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
   below. Supervisor assignment is claim-based, not set at creation — see
   [Work order claim model](#work-order-claim-model) below for `supervisor_id` (legacy,
   unused going forward) vs. `claimed_by_supervisor_id`/`claimed_at` (the real thing).
+  `never_entered` is set once, idempotently, by `timerJob.detectNeverEntered` when
+  `scheduled_time` plus a grace period (the same duration as the global L1 timer) passes
+  with no `PermitEntry` ever created — nobody scanned in at all. Never cleared once true.
 - **PermitEntry** — the actual safety record, one-to-one with a WorkOrder. This is the
   object everything else in the app is really about. Holds:
   - Entry evidence: photo path, timestamp, GPS lat/lng
@@ -260,6 +305,13 @@ Six tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
 - **SmsLog** — one row per SMS actually attempted, with delivery status. Every
   escalation and confirmation SMS is logged here — this table is also how the
   escalation timer job knows what's already been sent, so it never double-sends.
+
+**Contractor compliance score is computed, not stored.** There's no dedicated table for
+it — `complianceScoreService.getContractorComplianceScore(contractorId)` derives it live
+from `PermitEntry` (status + whether an escalation `SmsLog` was ever sent) and
+`WorkOrder.never_entered` every time it's requested, via
+`GET /api/admin/contractors/:id/compliance-score` or the certificate PDF. See
+[§9 API reference](#9-api-reference) for both endpoints.
 
 ### Per-work-order escalation timer
 
@@ -579,6 +631,18 @@ dependency on venue wifi for one specific feature. Running the model locally rem
 both risks: once the model weights are cached (the only network call this service ever
 makes), it works completely offline.
 
+**Disabled entirely in production.** `ppeDetectionService.detectPpe` checks
+`NODE_ENV` first and, when it's `"production"`, returns immediately — no file read, no
+network call to `ppe-service` at all — with `ppe_verified: false` and
+`ppe_detection_result: { predictions: [], model: "skipped-in-production", checked_at }`.
+There is no production deployment of `ppe-service`; without this check, every permit in
+production would spend the full 10-second timeout failing to reach a service that was
+never going to be there. The backend's own startup log reflects this too: it logs
+`"PPE detection disabled for production"` instead of probing `ppe-service`'s `/health`
+endpoint (see below) in that case. Local development is unaffected — `NODE_ENV` is
+`"development"` in `.env` by default, so PPE detection runs exactly as described in the
+rest of this section.
+
 **Model:** `yolov8s-worldv2.pt` (YOLO-World small), loaded via the `ultralytics`
 library. YOLO-World is zero-shot / open-vocabulary — rather than fixed pretrained
 classes, it's given a list of text prompts at startup and detects anything matching
@@ -637,13 +701,29 @@ exactly like a GPS mismatch: recorded, never blocking. The result (verified flag
 detection JSON, including per-class confidence) is stored on the `PermitEntry` and shown
 as a badge plus a detail section on the admin permit view.
 
-**"Not verified" vs. "check failed" are shown differently.** If the service was
-unreachable, the admin UI shows a muted **"PPE check failed"** rather than the amber
-**"PPE not verified"** — an infrastructure outage and a genuine absence of PPE are very
-different signals, and previously both rendered identically, which made a stopped
-`ppe-service` look like universal PPE non-compliance. The backend also probes
-`GET /health` once at startup and logs a loud warning if the service is down, so this
-failure mode is visible before any permit is opened rather than only in per-request logs.
+**"Not verified", "check failed", and "disabled in production" are shown as three
+distinct states, not collapsed into one.** All three leave `ppe_verified: false` with no
+confidence score, but they mean different things and are surfaced differently on the
+admin permit detail view (badge + status row) and in the PDF compliance export:
+- **"Not verified"** (amber) — the check ran and found nothing above the confidence
+  threshold. A genuine absence-of-PPE signal.
+- **"Check failed"** (muted) — `ppe-service` was unreachable, timed out, or errored.
+  An infrastructure problem, not a PPE finding — distinguished by `ppe_detection_result.error`
+  being set. The backend also probes `GET /health` once at startup and logs a loud
+  warning if the service is down, so this failure mode is visible before any permit is
+  opened rather than only in per-request logs.
+- **"Disabled in production"** (muted) — the check was never attempted at all, because
+  `NODE_ENV=production` (see above) — distinguished by
+  `ppe_detection_result.model === "skipped-in-production"`. Rendering this the same as
+  either of the other two would be actively misleading on a compliance record: "not
+  verified" would read as a finding that was never made, and "check failed" implies an
+  outage an operator could go fix, when there is nothing to fix — the check is
+  intentionally off.
+
+Before this distinction existed, "check failed" and "not verified" rendered identically
+too, which made a stopped `ppe-service` look like universal PPE non-compliance — the
+same class of bug the production-disabled state could have silently reintroduced if it
+had reused either existing label instead of getting its own.
 
 **Running it:** see `ppe-service/README.md`. In short:
 ```bash
@@ -671,6 +751,17 @@ actually sends it. The provider itself is swappable via `SmsFactory`:
   to the bare 10-digit format Fast2SMS's "Quick" route expects.
 
 Selected via `SMS_PROVIDER` in `backend/.env`.
+
+**Worker-facing messages are in Hindi; operational messages stay English.** The two
+message types a worker themself receives — `entry` (duty-of-care notice) and `exit`
+(carries the confirmation link) — are written in Hindi. `escalation_supervisor` (L1),
+`escalation_nodal` (L2), and `escalation_family` all stay English, since those go to
+roles operating the system, not the worker being notified. Manhole IDs and the
+confirmation URL are interpolated untranslated in both languages — an identifier and a
+link aren't language-dependent content. `Fast2SmsProvider`'s `language` parameter is
+content-detected (any non-ASCII character → `"unicode"`, otherwise → `"english"`) rather
+than hardcoded to `"english"` — without this, Devanagari text would be mis-encoded or
+rejected by Fast2SMS on the wire regardless of what `smsService.js` builds.
 
 > **Gotcha: `SMS_PROVIDER` wins over `MOCK_SMS`.** `SmsFactory` reads
 > `process.env.SMS_PROVIDER` first and only falls back to checking `MOCK_SMS` when
@@ -708,6 +799,13 @@ timestamps and GPS (with mismatch flags), entry/exit photos embedded inline,
 entry/exit PPE confidence scores, the full SMS log with delivery status, and the
 resolution note + resolving admin if the permit was manually closed. A missing or
 corrupt photo file degrades that one section rather than failing the whole export.
+The PPE check row shows "Disabled in production deployment" (detected from
+`ppe_detection_result.model === "skipped-in-production"`) rather than folding it into
+"Not verified" — on a compliance record specifically, that ambiguity is worse than on
+the live dashboard: "Not verified" reads as a finding on the official record, when the
+true fact is that no check was ever attempted. See
+[PPE detection](#7-ppe-detection-local-yolo-world-service) for the full three-state
+breakdown this also applies to the admin permit detail view.
 
 **Worker phone is shown unmasked in this export**, unlike the dashboard table (which
 masks it for day-to-day viewing) — this document *is* the compliance record a
@@ -783,6 +881,12 @@ required; "public" means no auth header needed (still rate-limited where noted).
 |---|---|---|
 | `GET /:id/export-pdf` | admin | Download a PDF audit trail for one permit — GPS, PPE, photos, SMS log, resolution |
 
+### Contractor compliance — `/api/admin/contractors`
+| Method & path | Role | Purpose |
+|---|---|---|
+| `GET /:id/compliance-score` | admin | Score + component counts (clean/escalated/unconfirmed/never_entered) for one contractor |
+| `GET /:id/compliance-certificate` | admin | Download a one-page PDF certificate summarizing the same score |
+
 ### Contractor self-service — `/api/contractor`
 | Method & path | Role | Purpose |
 |---|---|---|
@@ -797,7 +901,7 @@ required; "public" means no auth header needed (still rate-limited where noted).
 | Method & path | Role | Purpose |
 |---|---|---|
 | `GET /api/reference/contractors` | admin, supervisor | Dropdown data |
-| `GET /api/reference/manholes` | admin, supervisor | Dropdown data, filterable by `?ward=` |
+| `GET /api/reference/manholes` | admin, supervisor | Dropdown data, filterable by `?ward=` and/or `?city_id=` (composable) |
 | `PATCH /api/admin/manholes/:id/location` | admin | Set a manhole's real GPS coordinates |
 | `GET /api/reference/supervisors` | admin, supervisor | Dropdown data, filterable by `?contractor_id=` |
 
@@ -943,7 +1047,7 @@ venv\Scripts\uvicorn main:app --port 8000
 ### Tests
 ```bash
 cd backend
-npm test              # jest + supertest, 9 suites / 42 tests — always mock SMS, regardless of .env
+npm test              # jest + supertest, 12 suites / 45 tests — always mock SMS, regardless of .env
 
 cd ppe-service
 venv\Scripts\pip install -r requirements.txt   # adds pytest + httpx, test-only
@@ -991,6 +1095,14 @@ Backend suites (`backend/tests/`):
   `timerJob.js`'s exact escalation-SMS query shape end-to-end (this last one exists
   because a real bug slipped through here once — see the note in
   [Work order claim model](#work-order-claim-model)).
+- `neverEntered.test.js` — `timerJob.detectNeverEntered` flags a past-scheduled,
+  permit-less work order exactly once across two runs (idempotent), and leaves an
+  unclaimed-but-recent job and an already-claimed one alone.
+- `complianceScore.test.js` — the compliance score formula: clean/escalated/unconfirmed/
+  never_entered bucket classification, including the priority rule that an escalated
+  permit later manually closed still counts as escalated, not clean.
+- `cityScope.test.js` — a manhole's `city_id` persists as Mumbai's id and is queryable
+  via `?city_id`, including that a nonexistent city_id correctly excludes it.
 
 PPE service suite (`ppe-service/tests/test_golden_images.py`) is new — nothing existed
 there before. **Known limitation, documented in `ppe-service/tests/README.md`:** the 5
@@ -1148,7 +1260,7 @@ genuinely unclaimed, to demonstrate what "available to claim" looks like.
   will simply flow onto more pages via pdfkit's automatic pagination — untested at
   scale, but not expected to be a real problem given how few SMS types exist per
   permit.
-- **The frontend has no automated test coverage.** All 42 backend Jest tests + 11 PPE
+- **The frontend has no automated test coverage.** All 45 backend Jest tests + 11 PPE
   golden-image tests exercise backend logic and the real model; every frontend page and
   flow (including the claim-model UI, the PDF export button, and the escalation-ack
   page) is verified manually only. Every feature pass on this project so far has been
