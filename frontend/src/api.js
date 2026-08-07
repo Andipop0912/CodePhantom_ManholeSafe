@@ -1,5 +1,20 @@
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 
+// No request in this app previously had any timeout — a fetch() with no
+// AbortSignal waits on the underlying TCP/OS timeout (which can be minutes)
+// if the backend is unreachable, leaving a supervisor staring at a spinner
+// with no actionable feedback. Two tiers: uploads (entry/exit photo
+// submission) get longer, since that's real multipart data over what may be
+// a poor field connection — see the offline-detection work this pairs with.
+const DEFAULT_TIMEOUT_MS = 30000;
+const UPLOAD_TIMEOUT_MS = 60000;
+
+function withTimeout(ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 // sessionStorage, not localStorage: this one key holds whichever role last
 // logged in (Admin/Supervisor/Contractor share the single 'ms_auth' slot —
 // see getToken/getRole/getUser below, all reads of this same key). With
@@ -42,11 +57,24 @@ async function request(path, { method = 'GET', body, isForm = false, auth = true
     if (token) headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_URL}${path}`, {
-    method,
-    headers,
-    body: isForm ? body : body ? JSON.stringify(body) : undefined,
-  });
+  const { signal, clear } = withTimeout(isForm ? UPLOAD_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+
+  let res;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      method,
+      headers,
+      body: isForm ? body : body ? JSON.stringify(body) : undefined,
+      signal,
+    });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('The request timed out. Check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clear();
+  }
 
   let data = null;
   const text = await res.text();
@@ -72,9 +100,22 @@ async function request(path, { method = 'GET', body, isForm = false, auth = true
 // linked to directly with a plain <a href>.
 async function downloadBlob(path, filenameHint) {
   const token = getToken();
-  const res = await fetch(`${API_URL}${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const { signal, clear } = withTimeout(DEFAULT_TIMEOUT_MS);
+
+  let res;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal,
+    });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('The request timed out. Check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clear();
+  }
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
