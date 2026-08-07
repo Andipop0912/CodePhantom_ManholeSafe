@@ -1,5 +1,6 @@
 const request = require('supertest');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const app = require('../src/app');
 const { PrismaClient } = require('@prisma/client');
 
@@ -12,6 +13,20 @@ let existingWorkOrder;
 
 beforeAll(async () => {
   const suffix = Date.now();
+
+  // This suite is the only one in the project that authenticates via a real
+  // login call — every other fixture here (contractor/supervisor/manhole,
+  // below) is self-created in this same beforeAll, but this admin row
+  // previously wasn't; it silently depended on dev.db already having a
+  // seeded admin. Against an isolated, freshly-migrated test database (see
+  // tests/jest.setup.js) there is no admin row until something creates one,
+  // so this upserts the exact admin/password123 credentials the login call
+  // below expects — same bcrypt+upsert pattern prisma/seed.js uses.
+  await prisma.admin.upsert({
+    where: { username: 'admin' },
+    update: {},
+    create: { username: 'admin', password: await bcrypt.hash('password123', 10) },
+  });
 
   const res = await request(app)
     .post('/api/auth/admin/login')

@@ -264,24 +264,19 @@ model PermitEntry {
   l2_acked_by             String?
   l2_acked_at             DateTime?
 
-  // Worker SOS — a self-service distress link, distinct from the timer-driven
-  // escalation ladder above. Generated at permit-*open* time (not exit, unlike
-  // worker_confirm_token), using the same crypto.randomBytes(32) pattern as
-  // every other token on this model, so it's ready to text out with the very
-  // first SMS the worker receives. Deliberately NOT single-use like
-  // worker_confirm_token: an accidental tap while the permit is in_progress
-  // should just re-flag/re-notify, not error — see publicService.triggerSos.
+// Worker SOS — a self-service distress link, distinct from the timer-driven
+  // escalation ladder above. Generated at permit-open time using the same
+  // crypto.randomBytes(32) pattern as other system tokens.
   sos_token               String?   @unique
-  // Set the first time the worker taps the SOS link. Distinguishes "worker
-  // actively asked for help" from a timer-driven escalation for the admin UI
-  // (see StatusExplainer/PermitDetail) — both can leave status "escalated",
-  // but they mean very different things to whoever's about to respond.
-  // Deliberately never cleared back to false: a worker having asked for help
-  // once during this permit stays true for its remaining lifetime, even if
-  // they tap again later (worker_flagged_at updates on every tap, though —
-  // see triggerSos).
+
+  // Indicates whether the worker has manually raised an SOS.
   worker_flagged          Boolean   @default(false)
   worker_flagged_at       DateTime?
+
+  // Digital Evidence Package (L2 escalation only) — generated exactly once,
+  // never overwritten, never regenerated. Used by the public evidence endpoint.
+  evidence_token          String?   @unique
+  evidence_generated_at   DateTime?
 
   workOrder               WorkOrder @relation(fields: [work_order_id], references: [id])
   resolvedByAdmin         Admin?    @relation(fields: [resolved_by_admin_id], references: [id])

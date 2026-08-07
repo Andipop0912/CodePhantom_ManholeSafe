@@ -5,6 +5,10 @@ import StatusBadge from '../components/StatusBadge';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
 import StatTile from '../components/ui/StatTile';
+import Skeleton from '../components/ui/Skeleton';
+import EmptyState from '../components/ui/EmptyState';
+import ErrorCard from '../components/ui/ErrorCard';
+import ActivityTimeline from '../components/ActivityTimeline';
 import StatusBreakdownChart from '../components/charts/StatusBreakdownChart';
 import GpsRiskMeter from '../components/charts/GpsRiskMeter';
 import CloseTimeTrend from '../components/charts/CloseTimeTrend';
@@ -32,6 +36,7 @@ export default function AdminLedger() {
   // null = default (unsorted, server order). 'asc' surfaces weakest PPE
   // evidence first, which is the reason this column exists.
   const [ppeSort, setPpeSort] = useState(null);
+  const [lastLoadedAt, setLastLoadedAt] = useState(null);
 
   useEffect(() => {
     const timer = setInterval(() => setTick((t) => t + 1), 1000);
@@ -56,6 +61,7 @@ export default function AdminLedger() {
       );
       setPermits(Object.fromEntries(entries.filter(([, permit]) => permit)));
       setPage(1);
+      setLastLoadedAt(new Date());
     } catch (err) {
       setError(err.message);
     } finally {
@@ -152,6 +158,66 @@ export default function AdminLedger() {
 
   const unconfirmed = workOrders.filter((wo) => (permits[wo.id]?.status || wo.status) === 'unconfirmed').length;
 
+  // Distinct from "Unconfirmed" above: pending_confirmation is the window
+  // still being open (worker hasn't tapped the link yet, but hasn't timed
+  // out either); unconfirmed is that window having already expired. Two
+  // different operational signals, kept as two separate counters rather
+  // than merged.
+  const awaitingConfirmation = workOrders.filter(
+    (wo) => (permits[wo.id]?.status || wo.status) === 'pending_confirmation'
+  ).length;
+
+  // Workers with an entry logged today (by entry_time's calendar date),
+  // regardless of whether that permit has since closed — "how many people
+  // physically went into a manhole today," not "how many are in one right
+  // now" (that's the separate "Permits open now" tile).
+  const activeWorkersToday = useMemo(() => {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    return Object.values(permits).filter((p) => p.entry_time && p.entry_time.slice(0, 10) === todayKey).length;
+  }, [permits]);
+
+  // Not a status bucket — never_entered is an orthogonal flag a still-`pending`
+  // work order can carry (nobody ever scanned in within the grace period), not
+  // a mutually-exclusive state, so it doesn't belong inside statusCounts'
+  // part-to-whole breakdown below. Surfaced as its own count instead. Moved
+  // above compliancePercent (which depends on it) — it was previously
+  // declared after its own first use there, which throws
+  // "Cannot access 'neverEnteredCount' before initialization" (const/let are
+  // not hoisted the way function declarations are).
+  const neverEnteredCount = useMemo(
+    () => workOrders.filter((wo) => wo.never_entered).length,
+    [workOrders]
+  );
+
+  // Client-side approximation of complianceScoreService.js's formula
+  // (Clean / (Clean + Escalated + Unconfirmed + NeverEntered) * 100),
+  // computed across every contractor currently loaded rather than one at a
+  // time — the admin API only exposes that score per-contractor, and
+  // fetching it per row here would mean one extra request per contractor on
+  // every poll. "Ever escalated" is approximated via l1_ack_used/l2_ack_used
+  // (the same proxy EscalationAckDot below already uses) since a permit's
+  // escalation history isn't preserved once an admin resolves it back to
+  // 'closed' — this is an honest limitation of the current schema, not a
+  // rounding choice; see the L1/L2 ack flags' own comments in schema.prisma.
+  const compliancePercent = useMemo(() => {
+    let clean = 0;
+    let escalated = 0;
+    let unconfirmedCount = 0;
+    workOrders.forEach((wo) => {
+      const permit = permits[wo.id];
+      if (wo.never_entered) return; // counted separately below
+      if (!permit || permit.status !== 'closed') {
+        if (permit?.status === 'unconfirmed') unconfirmedCount += 1;
+        return;
+      }
+      const everEscalated = permit.status === 'escalated' || permit.l1_ack_used || permit.l2_ack_used;
+      if (everEscalated) escalated += 1;
+      else clean += 1;
+    });
+    const denominator = clean + escalated + unconfirmedCount + neverEnteredCount;
+    return denominator > 0 ? Math.round((clean / denominator) * 100) : null;
+  }, [workOrders, permits, neverEnteredCount]);
+
   // Chart data — derived from the same workOrders/permits already in memory,
   // no extra requests.
   const statusCounts = useMemo(() => {
@@ -163,15 +229,6 @@ export default function AdminLedger() {
     });
     return counts;
   }, [workOrders, permits]);
-
-  // Not a status bucket — never_entered is an orthogonal flag a still-`pending`
-  // work order can carry (nobody ever scanned in within the grace period), not
-  // a mutually-exclusive state, so it doesn't belong inside statusCounts'
-  // part-to-whole breakdown above. Surfaced as its own count instead.
-  const neverEnteredCount = useMemo(
-    () => workOrders.filter((wo) => wo.never_entered).length,
-    [workOrders]
-  );
 
   const gpsStats = useMemo(() => {
     const withGps = Object.values(permits).filter((p) => p.entry_lat != null || p.exit_lat != null || p.location_missing);
@@ -219,18 +276,62 @@ export default function AdminLedger() {
     return Object.values(map);
   }, [workOrders, permits]);
 
+  const selectByWorkOrderId = (workOrderId) => {
+    const wo = workOrders.find((w) => w.id === workOrderId);
+    if (wo) setSelected(wo);
+  };
+
   return (
     <div style={{ display: 'grid', gap: 22 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
         <div>
           <div className="mono" style={{ fontSize: 12, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--ink-muted)' }}>Admin dashboard</div>
-          <div className="display" style={{ fontSize: 32, fontWeight: 700 }}>Control room</div>
+          <div className="display" style={{ fontSize: 32, fontWeight: 700 }}>Command Center</div>
         </div>
+        {lastLoadedAt && (
+          <div className="mono" style={{ fontSize: 12, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span
+              aria-hidden="true"
+              style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--status-good)' }}
+            />
+            Updated {formatElapsed(lastLoadedAt)}
+          </div>
+        )}
+      </div>
+
+      {/* Executive KPI row — the four numbers a municipal officer checks
+          first: is anyone in danger right now (Emergency), is the program
+          working (Compliance), is anything about to become a problem
+          (Awaiting confirmation), and how much is actually happening today
+          (Active workers). Operational detail tiles (open count, close time,
+          unconfirmed, never-entered) stay in the secondary row below —
+          nothing removed, just re-prioritized. */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16 }}>
+        <StatTile
+          label="Emergency alerts"
+          value={escalationsNow}
+          accentColor={escalationsNow > 0 ? 'var(--status-critical)' : 'var(--status-good)'}
+          delta={escalationsNow > 0 ? { value: 'Needs attention', good: false } : undefined}
+        />
+        <StatTile
+          label="Compliance"
+          value={compliancePercent == null ? '—' : `${compliancePercent}%`}
+          accentColor={
+            compliancePercent == null
+              ? 'var(--ink-muted)'
+              : compliancePercent >= 90
+              ? 'var(--status-good)'
+              : compliancePercent >= 70
+              ? 'var(--status-warning)'
+              : 'var(--status-critical)'
+          }
+        />
+        <StatTile label="Awaiting confirmation" value={awaitingConfirmation} accentColor="var(--status-warning)" />
+        <StatTile label="Active workers today" value={activeWorkersToday} accentColor="var(--series-1)" />
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 16 }}>
         <StatTile label="Permits open now" value={totalOpen} accentColor="var(--series-1)" />
-        <StatTile label="Escalations now" value={escalationsNow} accentColor="var(--status-critical)" />
         <StatTile label="Avg close time" value={`${averageCloseMinutes} min`} accentColor="var(--series-4)" />
         <StatTile label="Unconfirmed" value={unconfirmed} accentColor="var(--status-warning)" />
         <StatTile label="Never entered" value={neverEnteredCount} accentColor="var(--status-serious)" />
@@ -238,15 +339,10 @@ export default function AdminLedger() {
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
         <StatusBreakdownChart counts={statusCounts} />
-        <GpsRiskMeter
-          {...gpsStats}
-          onSelectPermit={(workOrderId) => {
-            const wo = workOrders.find((w) => w.id === workOrderId);
-            if (wo) setSelected(wo);
-          }}
-        />
+        <GpsRiskMeter {...gpsStats} onSelectPermit={selectByWorkOrderId} />
         <CloseTimeTrend points={closeTimeTrendPoints} />
         <ContractorBreakdownTable rows={contractorRows} />
+        <ActivityTimeline permits={permits} workOrders={workOrders} onSelect={selectByWorkOrderId} />
       </div>
 
       <Card padding={18}>
@@ -283,10 +379,31 @@ export default function AdminLedger() {
           </div>
         </div>
 
-        {loading && <div style={{ color: 'var(--ink-secondary)' }}>Loading dashboard…</div>}
-        {error && <div style={{ color: 'var(--status-critical)' }}>{error}</div>}
+        {loading && (
+          <div style={{ display: 'grid', gap: 10 }}>
+            <Skeleton variant="text" lines={1} height={16} width="40%" />
+            {Array.from({ length: 5 }).map((_, i) => (
+              <Skeleton key={i} height={44} radius="var(--radius-sm)" />
+            ))}
+          </div>
+        )}
 
-        {!loading && !error && (
+        {!loading && error && <ErrorCard message={error} onRetry={load} />}
+
+        {!loading && !error && sorted.length === 0 && (
+          <EmptyState
+            icon={hasActiveFilters ? '🔍' : '📋'}
+            title={hasActiveFilters ? 'No work orders match these filters' : 'No work orders yet'}
+            description={
+              hasActiveFilters
+                ? 'Try clearing a filter — the work order you\'re looking for may just be outside the current view.'
+                : 'Work orders created by an admin will show up here once scheduled.'
+            }
+            action={hasActiveFilters ? <Button variant="secondary" size="sm" onClick={resetFilters}>Reset filters</Button> : undefined}
+          />
+        )}
+
+        {!loading && !error && sorted.length > 0 && (
           <>
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1180 }}>

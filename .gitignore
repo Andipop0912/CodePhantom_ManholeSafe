@@ -21,6 +21,11 @@ frontend/dist/
 backend/prisma/dev.db
 backend/prisma/dev.db-journal
 
+# SQLite test database — fully isolated from dev.db (see tests/jest.setup.js
+# and package.json's pretest script), recreated by `npm test` every run
+backend/prisma/test.db
+backend/prisma/test.db-journal
+
 # Uploaded entry/exit evidence photos — local runtime data, not source
 backend/uploads/*
 !backend/uploads/.gitkeep

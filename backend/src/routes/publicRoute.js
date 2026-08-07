@@ -22,4 +22,22 @@ router.post('/escalation/:level/ack/:token', confirmLimiter, publicController.ac
 // limiter as every other public token-action route.
 router.get('/sos/:token', confirmLimiter, publicController.triggerSos);
 
+// Digital Evidence Package (L2 escalation) — a family member or emergency
+// responder opens this straight from the family-alert SMS, unauthenticated.
+// Separate limiter because this is a read-only PDF endpoint.
+const evidenceLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: {
+    message:
+      'Too many evidence report requests from this IP, please try again after 15 minutes',
+  },
+});
+
+router.get(
+  '/evidence/:token',
+  evidenceLimiter,
+  publicController.getEvidencePdf
+);
+
 module.exports = router;

@@ -7,6 +7,7 @@ import CameraCapture from '../components/CameraCapture';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
 import TimerRing from '../components/TimerRing';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { toPlainErrorMessage } from '../utils/errorMessages';
 
 // Named steps an admin/supervisor actually experiences, in order, per mode.
@@ -25,23 +26,55 @@ function stepProgress(mode, step) {
   return { current: index + 1, total: sequence.length };
 }
 
-// Small always-visible "Step X of Y" so a supervisor mid-flow, one-handed and
-// under time pressure, never has to guess how much is left.
+// Purely visual (fade-in on step change, the step-dot fill/scale states) —
+// injected once so multiple mounts of this flow (open, then later exit on
+// the same job) don't duplicate the stylesheet. No behavior here, only
+// styling: nothing in this block reads or writes any of the flow's state.
+let permitFlowStylesInjected = false;
+function ensurePermitFlowStyles() {
+  if (permitFlowStylesInjected || typeof document === 'undefined') return;
+  const styleTag = document.createElement('style');
+  styleTag.textContent = `
+    @keyframes ms-step-fade-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    .ms-step-screen { animation: ms-step-fade-in 220ms ease; }
+    .ms-step-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--surface-3);
+      transition: background 180ms ease, transform 180ms ease;
+    }
+    .ms-step-dot[data-state='done'] { background: var(--status-good); }
+    .ms-step-dot[data-state='current'] { background: var(--accent); transform: scale(1.35); }
+  `;
+  document.head.appendChild(styleTag);
+  permitFlowStylesInjected = true;
+}
+
+// Always-visible "Step X of Y" plus a dot-per-step progress strip, so a
+// supervisor mid-flow, one-handed and under time pressure, never has to
+// guess how much is left or scan back through text to find their place.
 function StepIndicator({ mode, step }) {
+  ensurePermitFlowStyles();
   const progress = stepProgress(mode, step);
   if (!progress) return null;
   return (
-    <div
-      className="mono"
-      style={{
-        fontSize: 12,
-        fontWeight: 700,
-        color: 'var(--ink-muted)',
-        letterSpacing: '0.04em',
-        marginBottom: 10,
-      }}
-    >
-      Step {progress.current} of {progress.total}
+    <div style={{ marginBottom: 10 }}>
+      <div
+        className="mono"
+        style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)', letterSpacing: '0.04em', marginBottom: 6 }}
+      >
+        Step {progress.current} of {progress.total}
+      </div>
+      <div style={{ display: 'flex', gap: 6 }} aria-hidden="true">
+        {Array.from({ length: progress.total }).map((_, i) => (
+          <span
+            key={i}
+            className="ms-step-dot"
+            data-state={i + 1 < progress.current ? 'done' : i + 1 === progress.current ? 'current' : 'upcoming'}
+          />
+        ))}
+      </div>
     </div>
   );
 }
@@ -81,8 +114,31 @@ export default function SupervisorPermitFlow({ mode }) {
   const [permitEntry, setPermitEntry] = useState(null);
   const [loadingPermit, setLoadingPermit] = useState(mode === 'exit');
   const [secondsLeft, setSecondsLeft] = useState(null);
-  const [secondsElapsed, setSecondsElapsed] = useState(0);
-  const [totalWindowSeconds, setTotalWindowSeconds] = useState(3600);
+const [secondsElapsed, setSecondsElapsed] = useState(0);
+const [totalWindowSeconds, setTotalWindowSeconds] = useState(3600);
+
+const isOnline = useOnlineStatus();
+
+// Warn before an accidental tab close/refresh while a permit is in progress.
+useEffect(() => {
+  const inProgress =
+    step !== 'scan' &&
+    step !== 'active_screen' &&
+    step !== 'done';
+
+  if (!inProgress) return undefined;
+
+  const handler = (e) => {
+    e.preventDefault();
+    e.returnValue = '';
+  };
+
+  window.addEventListener('beforeunload', handler);
+
+  return () => {
+    window.removeEventListener('beforeunload', handler);
+  };
+}, [step]);
 
   // Fetch permit entry if we are in exit mode to get entry time and show active status
   useEffect(() => {
@@ -263,12 +319,13 @@ export default function SupervisorPermitFlow({ mode }) {
   }
 
   if (loadingPermit) {
-    return <div style={{ color: 'var(--ink-secondary)', padding: 24, textAlign: 'center' }}>Loading permit details…</div>;
+    return <Spinner label="Loading permit details…" />;
   }
 
   if (step === 'active_screen') {
     return (
       <Screen title="Active permit" onBack={() => navigate('/supervisor')}>
+        {error && <ErrorBanner>{error}</ErrorBanner>}
         <Card padding={18} style={{ marginBottom: 20 }}>
           <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
             {permitEntry?.workOrder?.manhole?.qr_code_id}
@@ -469,13 +526,24 @@ export default function SupervisorPermitFlow({ mode }) {
           </Button>
         )}
         {error && <ErrorBanner>{error}</ErrorBanner>}
+        {!isOnline && (
+          <ErrorBanner>
+            You're offline right now — this can't be submitted until your connection is back. Nothing has
+            been lost; try again once you have signal.
+          </ErrorBanner>
+        )}
         {/* Primary action for the entire flow, so it gets the largest tap
             target on the page (not just size="lg") and a visible spinner —
             on a slow connection a plain disabled button with unchanged text
-            reads as frozen, not "working". */}
-        <Button fullWidth size="lg" disabled={submitting} onClick={handleSubmit} style={primaryActionStyle}>
+            reads as frozen, not "working". Also disabled while offline
+            (rather than letting the request fail after a tap) since
+            `submitting` already exists precisely to block a second tap from
+            firing a duplicate request while the first is in flight. */}
+        <Button fullWidth size="lg" disabled={submitting || !isOnline} onClick={handleSubmit} style={primaryActionStyle}>
           {submitting ? (
             <SpinnerInline label="Submitting…" />
+          ) : !isOnline ? (
+            'Waiting for connection…'
           ) : mode === 'open' ? (
             'Open permit'
           ) : (
@@ -550,7 +618,7 @@ const primaryActionStyle = { minHeight: 60, fontSize: 17 };
 
 function Screen({ title, onBack, children, mode, step }) {
   return (
-    <div>
+    <div className="ms-step-screen">
       <button onClick={onBack} style={backLink}>
         ← Back
       </button>

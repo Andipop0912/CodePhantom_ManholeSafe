@@ -1,16 +1,25 @@
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 
+// sessionStorage, not localStorage: this one key holds whichever role last
+// logged in (Admin/Supervisor/Contractor share the single 'ms_auth' slot —
+// see getToken/getRole/getUser below, all reads of this same key). With
+// localStorage, that slot is shared across every tab/window on this origin,
+// so an Admin logging in in one tab silently overwrites the token a
+// Supervisor is actively using in another tab; the Supervisor tab's next
+// request then carries the Admin's role and gets rejected by the role
+// guard on routes like POST /supervisor/permit/open. sessionStorage is
+// scoped per tab, so each tab's login stays its own.
 function getAuth() {
   try {
-    return JSON.parse(localStorage.getItem('ms_auth') || 'null');
+    return JSON.parse(sessionStorage.getItem('ms_auth') || 'null');
   } catch {
     return null;
   }
 }
 
 export function setAuth(auth) {
-  if (auth) localStorage.setItem('ms_auth', JSON.stringify(auth));
-  else localStorage.removeItem('ms_auth');
+  if (auth) sessionStorage.setItem('ms_auth', JSON.stringify(auth));
+  else sessionStorage.removeItem('ms_auth');
 }
 
 export function getToken() {

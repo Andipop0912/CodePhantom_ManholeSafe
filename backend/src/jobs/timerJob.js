@@ -1,6 +1,7 @@
 const cron = require('node-cron');
 const crypto = require('crypto');
 const smsService = require('../services/smsService');
+const pdfExportService = require('../services/pdfExportService');
 const logger = require('../config/logger');
 const prisma = require('../config/db');
 const { getL1TimerMs, getL2TimerMs, getEffectiveL1Deadline } = require('../config/timers');
@@ -8,6 +9,13 @@ const { getL1TimerMs, getL2TimerMs, getEffectiveL1Deadline } = require('../confi
 // Same frontend-URL-cleanup pattern permitService.js uses for the worker
 // confirmation link.
 const frontendUrl = () => (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/['"]/g, '');
+
+// The evidence link is a direct backend download (no interactive frontend
+// page to render it through, unlike confirm/ack), so it needs the backend's
+// own public origin rather than FRONTEND_URL. Falls back to the local dev
+// API port so this works out of the box in development.
+const backendPublicUrl = () => (process.env.BACKEND_PUBLIC_URL || 'http://localhost:5000').replace(/['"]/g, '');
+const evidenceUrl = (token) => `${backendPublicUrl()}/api/public/evidence/${token}`;
 
 // Turns the stored PPE detection result into one plain-language clause for the
 // family alert. A family member cannot act on "ppe_verified: false, 0.16" — but
@@ -188,6 +196,26 @@ const startBackgroundJobs = () => {
           const l1Time = new Date(supervisorLog.sent_at).getTime();
           if (now.getTime() - l1Time > l2Timer) {
             logger.info(`Escalating Permit ${permit.id} to Level 2 (Nodal Officer)`);
+
+            // Digital Evidence Package: generated once, right as L2 fires,
+            // before either SMS goes out — the family alert embeds its
+            // secure link. Best-effort: a PDF-rendering failure must never
+            // block the nodal alert or the family alert, so this is
+            // isolated in its own try/catch and degrades to a plain "not
+            // available" line in the family SMS rather than losing the
+            // escalation entirely. Idempotent via the atomic
+            // evidence_token claim inside generateEvidencePackage — safe to
+            // call on every tick this permit is still in this branch.
+            let evidenceToken = null;
+            try {
+              const evidence = await pdfExportService.generateEvidencePackage(permit.id, { escalationTime: now });
+              evidenceToken = evidence.token;
+            } catch (evidenceError) {
+              logger.error(
+                `Failed to generate Digital Evidence Package for Permit ${permit.id}: ${evidenceError.message}`
+              );
+            }
+
             // Send first, update status after — not wrapped in a DB
             // transaction. Prisma's interactive-transaction timeout
             // (default 5s) was previously wrapping this SMS call, and a
@@ -202,6 +230,7 @@ const startBackgroundJobs = () => {
             // the message body is always valid — same ordering
             // permitService.exitPermit uses for the worker confirm token.
             const l2AckToken = crypto.randomBytes(32).toString('hex');
+            logger.info(`Admin/Nodal Alert Sent for Permit ${permit.id}`);
             await smsService.sendSMS(permit.id, nodalPhone, 'escalation_nodal', {
               emergency_contact_phone: permit.emergency_contact_phone,
               worker_phone: permit.worker_phone,
@@ -221,6 +250,7 @@ const startBackgroundJobs = () => {
             // errors, and the try/catch here guards the surrounding update.
             if (permit.emergency_contact_phone && !familyLog) {
               try {
+                logger.info(`Family Alert Sent for Permit ${permit.id}`);
                 await smsService.sendSMS(permit.id, permit.emergency_contact_phone, 'escalation_family', {
                   worker_phone: permit.worker_phone,
                   manhole_id: permit.workOrder.manhole.qr_code_id,
@@ -229,6 +259,11 @@ const startBackgroundJobs = () => {
                   supervisor_name: permit.workOrder.claimedBy.name,
                   supervisor_phone: permit.workOrder.claimedBy.phone,
                   ppe_summary: describePpeForFamily(permit),
+                  evidence_url: evidenceToken ? evidenceUrl(evidenceToken) : null,
+                  entry_time: permit.entry_time ? new Date(permit.entry_time).toLocaleString('en-IN') : null,
+                  expected_exit_time: permit.workOrder.estimated_end_time
+                    ? new Date(permit.workOrder.estimated_end_time).toLocaleString('en-IN')
+                    : null,
                 });
                 logger.info(`Family emergency alert sent for Permit ${permit.id}`);
               } catch (familyError) {

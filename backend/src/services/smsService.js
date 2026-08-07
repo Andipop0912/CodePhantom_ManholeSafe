@@ -3,6 +3,10 @@ const SmsFactory = require('./sms/SmsFactory');
 const prisma = require('../config/db');
 
 const sendSMS = async (permit_entry_id, phone, message_type, context) => {
+  // Resolved once and reused by both the success and failure logging below,
+  // rather than re-instantiating a provider a second time just to name it
+  // in the catch branch.
+  let providerName = 'unknown';
   try {
     let messageBody = '';
 
@@ -50,25 +54,47 @@ const sendSMS = async (permit_entry_id, phone, message_type, context) => {
       // ack link — acknowledgement is an operational signal from the response
       // chain, and nothing about a family member's reply should read as
       // "someone is handling it".
+      // Extended (Digital Evidence Package feature) to carry the secure
+      // evidence report link plus entry/expected-exit timestamps, on top of
+      // the original supervisor/maps/PPE context this template already
+      // carried — those weren't in the requested format's field list, but
+      // dropping them would be a real regression for anyone reading this on
+      // the worst day of their life, so they stay as a compact addendum
+      // rather than being replaced. "Worker: {Name}" from the requested
+      // format is rendered as the worker's phone number instead — this
+      // system captures worker identity as a phone number only, no name
+      // field exists to fill that placeholder with.
       case 'escalation_family':
         messageBody =
-          `URGENT — ${context.worker_phone} has not reported safely out of a manhole and is overdue. ` +
-          `Location: Manhole ${context.manhole_id}${context.ward ? `, ${context.ward}` : ''}` +
-          `${context.maps_link ? ` (${context.maps_link})` : ''}. ` +
-          `Site supervisor: ${context.supervisor_name} (${context.supervisor_phone}) — call them for updates. ` +
-          `Safety equipment check at entry: ${context.ppe_summary}. ` +
-          `Emergency services and the nodal officer have been alerted.`;
+          `⚠️ MANHOLESAFE EMERGENCY ALERT\n\n` +
+          `This is an automated emergency notification.\n\n` +
+          `The worker registered under your emergency contact has exceeded the permitted confined-space working duration. Emergency response has been initiated.\n\n` +
+          `Evidence of Work Report:\n${context.evidence_url || 'Not available'}\n\n` +
+          `Worker:\n${context.worker_phone}\n\n` +
+          `Location:\n${context.manhole_id}${context.ward ? ` - ${context.ward}` : ''}\n\n` +
+          `Entry Time:\n${context.entry_time || 'Not recorded'}\n\n` +
+          `Expected Exit:\n${context.expected_exit_time || 'Not specified'}\n\n` +
+          `Please immediately contact the contractor or municipal emergency services if required.\n\n` +
+          (context.supervisor_name
+            ? `Site supervisor: ${context.supervisor_name} (${context.supervisor_phone}). `
+            : '') +
+          (context.maps_link ? `Map: ${context.maps_link}. ` : '') +
+          `Safety equipment check at entry: ${context.ppe_summary}.\n\n` +
+          `This is an automatically generated safety alert from ManholeSafe.`;
         break;
       default:
         messageBody = 'System notification';
     }
 
     const provider = SmsFactory.getProvider();
-    
+    providerName = provider.constructor.name;
+
     // Call the abstracted provider
     const response = await provider.send(phone, messageBody);
 
-    // Log the SMS in the database with the provider's returned status
+    // Log the SMS in the database with the provider's returned status — the
+    // SmsLog model itself is unchanged (permit_entry_id, message_type,
+    // delivery_status, sent_at), reused exactly as it already was.
     await prisma.smsLog.create({
       data: {
         permit_entry_id,
@@ -77,10 +103,27 @@ const sendSMS = async (permit_entry_id, phone, message_type, context) => {
       },
     });
 
+    // Recipient number, provider, the raw provider response, and a failure
+    // reason (when present) aren't columns on SmsLog — adding them would be
+    // a schema change, which this pass is explicitly not allowed to make.
+    // They're recorded here instead as one structured log line per send,
+    // alongside the DB row, so every field this feature needs to audit is
+    // still captured and searchable without touching the schema.
+    logger.info('[SMS AUDIT]', {
+      permit_entry_id,
+      recipient: phone,
+      message_type,
+      provider: providerName,
+      delivery_status: response.status,
+      provider_response: response.response ?? null,
+      failure_reason: response.success ? null : response.error || null,
+      timestamp: new Date().toISOString(),
+    });
+
     return response.success;
   } catch (error) {
     logger.error(`SMS Service Error: ${error.message}`);
-    
+
     // Log the failed SMS
     try {
       await prisma.smsLog.create({
@@ -93,6 +136,17 @@ const sendSMS = async (permit_entry_id, phone, message_type, context) => {
     } catch (dbError) {
        logger.error(`Failed to record SMS failure in DB: ${dbError.message}`);
     }
+
+    logger.info('[SMS AUDIT]', {
+      permit_entry_id,
+      recipient: phone,
+      message_type,
+      provider: providerName,
+      delivery_status: 'failed',
+      provider_response: null,
+      failure_reason: error.message,
+      timestamp: new Date().toISOString(),
+    });
 
     return false;
   }
