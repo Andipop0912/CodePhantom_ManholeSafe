@@ -5,7 +5,10 @@ import { useEffect, useState } from 'react';
  * animated moment in the system: the escalation timer.
  * elapsedSeconds / thresholdSeconds crossing 1.0 shifts amber -> red.
  */
-export default function TimerRing({ elapsedSeconds, thresholdSeconds = 3600, size = 96 }) {
+// label/sublabel let a caller override the default HH:MM:SS readout — used
+// by the supervisor's countdown-to-escalation ring, which shows a plain
+// "MM:SS" / "until supervisor alert" pair instead of an elapsed-time clock.
+export default function TimerRing({ elapsedSeconds, thresholdSeconds = 3600, size = 96, label: labelOverride, sublabel }) {
   const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
@@ -23,12 +26,16 @@ export default function TimerRing({ elapsedSeconds, thresholdSeconds = 3600, siz
   const h = Math.floor(elapsedSeconds / 3600);
   const m = Math.floor((elapsedSeconds % 3600) / 60);
   const s = Math.floor(elapsedSeconds % 60);
-  const label = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  const defaultLabel = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  const label = labelOverride ?? defaultLabel;
 
   if (reducedMotion) {
     return (
-      <div className="mono" style={{ fontWeight: 600, color, fontSize: 15 }}>
-        {label}
+      <div style={{ textAlign: 'center' }}>
+        <div className="mono" style={{ fontWeight: 600, color, fontSize: 15 }}>
+          {label}
+        </div>
+        {sublabel && <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 2 }}>{sublabel}</div>}
       </div>
     );
   }
@@ -63,19 +70,25 @@ export default function TimerRing({ elapsedSeconds, thresholdSeconds = 3600, siz
         />
       </svg>
       <div
-        className="mono"
         style={{
           position: 'absolute',
           inset: 0,
           display: 'flex',
+          flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
-          fontSize: size < 80 ? 11 : 13,
-          fontWeight: 600,
-          color,
+          textAlign: 'center',
+          padding: 4,
         }}
       >
-        {label}
+        <div className="mono" style={{ fontSize: size < 80 ? 11 : size < 140 ? 13 : 22, fontWeight: 700, color, lineHeight: 1.1 }}>
+          {label}
+        </div>
+        {sublabel && (
+          <div style={{ fontSize: size < 140 ? 9.5 : 11.5, color: 'var(--ink-muted)', marginTop: 3, lineHeight: 1.2, maxWidth: size - 24 }}>
+            {sublabel}
+          </div>
+        )}
       </div>
     </div>
   );

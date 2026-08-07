@@ -596,7 +596,8 @@ const closeBtn = {
   border: 'none',
   fontSize: 18,
   lineHeight: 1,
-  padding: 4,
+  minWidth: 44,
+  minHeight: 44,
   color: 'var(--ink-primary)',
 };
 

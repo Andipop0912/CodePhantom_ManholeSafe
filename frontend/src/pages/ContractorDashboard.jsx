@@ -3,7 +3,19 @@ import { api, getUser } from '../api';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
 import StatTile from '../components/ui/StatTile';
-import StatusBadge from '../components/StatusBadge';
+
+// Contractor surface is deliberately the calmest in the app — plain text
+// labels, no ring motif, no status-urgency colors (see design spec: this
+// role reads a roster, it doesn't triage incidents).
+const STATUS_LABELS = {
+  pending: 'Not started',
+  in_progress: 'In progress',
+  pending_confirmation: 'Awaiting confirmation',
+  unconfirmed: 'Awaiting confirmation',
+  escalated: 'Needs attention',
+  closed: 'Closed',
+  completed: 'Closed',
+};
 
 export default function ContractorDashboard() {
   const user = getUser();
@@ -167,7 +179,8 @@ export default function ContractorDashboard() {
             </h3>
             <button
               onClick={() => setShowForm(false)}
-              style={{ background: 'transparent', border: 'none', color: 'var(--ink-muted)', fontSize: 16, cursor: 'pointer' }}
+              aria-label="Close form"
+              style={{ background: 'transparent', border: 'none', color: 'var(--ink-muted)', fontSize: 16, cursor: 'pointer', minWidth: 44, minHeight: 44 }}
             >
               ✕
             </button>
@@ -298,8 +311,8 @@ export default function ContractorDashboard() {
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)', marginTop: 2 }}>Scheduled: {new Date(job.scheduled_time).toLocaleString()}</div>
                 </div>
-                <div style={{ alignSelf: 'center' }}>
-                  <StatusBadge status={job.status} />
+                <div style={{ alignSelf: 'center', fontSize: 13, color: 'var(--ink-secondary)' }}>
+                  {STATUS_LABELS[job.status] || job.status}
                 </div>
               </div>
             ))

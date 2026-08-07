@@ -6,6 +6,7 @@ import ScannerErrorBoundary from '../components/ScannerErrorBoundary';
 import CameraCapture from '../components/CameraCapture';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
+import TimerRing from '../components/TimerRing';
 import { toPlainErrorMessage } from '../utils/errorMessages';
 
 // Named steps an admin/supervisor actually experiences, in order, per mode.
@@ -80,6 +81,8 @@ export default function SupervisorPermitFlow({ mode }) {
   const [permitEntry, setPermitEntry] = useState(null);
   const [loadingPermit, setLoadingPermit] = useState(mode === 'exit');
   const [secondsLeft, setSecondsLeft] = useState(null);
+  const [secondsElapsed, setSecondsElapsed] = useState(0);
+  const [totalWindowSeconds, setTotalWindowSeconds] = useState(3600);
 
   // Fetch permit entry if we are in exit mode to get entry time and show active status
   useEffect(() => {
@@ -107,10 +110,14 @@ export default function SupervisorPermitFlow({ mode }) {
     if (!permitEntry?.entry_deadline || step !== 'active_screen') return;
 
     const deadline = new Date(permitEntry.entry_deadline).getTime();
+    const entryTime = new Date(permitEntry.entry_time).getTime();
+    const totalWindow = Math.max(1, Math.round((deadline - entryTime) / 1000));
+    setTotalWindowSeconds(totalWindow);
 
     const tick = () => {
       const remaining = Math.max(0, Math.floor((deadline - Date.now()) / 1000));
       setSecondsLeft(remaining);
+      setSecondsElapsed(Math.max(0, Math.floor((Date.now() - entryTime) / 1000)));
     };
 
     tick();
@@ -249,8 +256,7 @@ export default function SupervisorPermitFlow({ mode }) {
   }
 
   function formatTime(sec) {
-    if (sec === null) return 'Calculating...';
-    if (sec <= 0) return '00:00 (Overdue - Escalating)';
+    if (sec === null) return '--:--';
     const m = Math.floor(sec / 60);
     const s = sec % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
@@ -272,21 +278,20 @@ export default function SupervisorPermitFlow({ mode }) {
             <div><strong>Entry time:</strong> {new Date(permitEntry?.entry_time).toLocaleTimeString()}</div>
             <div><strong>Worker phone:</strong> {permitEntry?.worker_phone}</div>
           </div>
-          <div style={{ borderTop: '1px dashed var(--border-hairline)', paddingTop: 12 }}>
-            <div style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--ink-muted)', marginBottom: 4 }}>
-              Time remaining before escalation
-              {/* permitEntry.entry_deadline is already the per-job deadline
-                  (derived from this work order's own estimated_end_time when
-                  it has one, else the global default) — this label just makes
-                  that visible instead of leaving the countdown looking like a
-                  generic, one-size-fits-all timer. */}
-              {permitEntry?.workOrder?.estimated_end_time && (
-                <span style={{ textTransform: 'none', letterSpacing: 'normal' }}> · job-specific timer</span>
-              )}
-            </div>
-            <div className="mono" style={{ fontSize: 26, fontWeight: 700, color: secondsLeft <= 30 ? 'var(--status-critical)' : 'var(--ink-primary)' }}>
-              {formatTime(secondsLeft)}
-            </div>
+          <div style={{ borderTop: '1px dashed var(--border-hairline)', paddingTop: 16, display: 'flex', justifyContent: 'center' }}>
+            {secondsLeft !== null && (
+              <TimerRing
+                elapsedSeconds={secondsElapsed}
+                thresholdSeconds={totalWindowSeconds}
+                size={168}
+                label={formatTime(secondsLeft)}
+                sublabel={
+                  secondsLeft <= 0
+                    ? 'Supervisor alert sent'
+                    : `until supervisor alert${permitEntry?.workOrder?.estimated_end_time ? ' · job-specific timer' : ''}`
+                }
+              />
+            )}
           </div>
         </Card>
 

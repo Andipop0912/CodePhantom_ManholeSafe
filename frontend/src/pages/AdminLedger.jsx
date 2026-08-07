@@ -337,7 +337,7 @@ export default function AdminLedger() {
                               <EscalationAckDot permit={permit} />
                               <WorkerFlaggedIcon permit={permit} />
                             </div>
-                            <StatusExplainer status={liveStatus} permit={permit} />
+                            <StatusExplainer status={liveStatus} permit={permit} workOrder={wo} />
                           </div>
                         </td>
                         <td style={tdStyle}>{elapsed}</td>
@@ -458,7 +458,14 @@ function ConfidenceValue({ label, value }) {
 // label alone — an admin scanning the table shouldn't have to open the
 // detail drawer just to learn that "unconfirmed" means the worker never
 // tapped the SMS link, not that something failed on the backend.
-function StatusExplainer({ status, permit }) {
+function StatusExplainer({ status, permit, workOrder }) {
+  if (workOrder?.never_entered) {
+    return (
+      <div style={explainerStyle}>
+        No one ever scanned in to start this job within the expected window.
+      </div>
+    );
+  }
   if (status === 'unconfirmed') {
     return (
       <div style={explainerStyle}>

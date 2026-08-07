@@ -22,11 +22,11 @@
 :root {
   color-scheme: light;
 
-  /* Surfaces */
-  --surface-0: #f3fbf1;   /* page plane */
+  /* Surfaces — concrete-white base, per the ochre-accent redesign */
+  --surface-0: #f2f0ea;   /* page plane */
   --surface-1: #ffffff;   /* card / chart surface */
-  --surface-2: #e3efe0;   /* raised card, input bg */
-  --surface-3: #d1e4d1;   /* hover wash, hairline gridline */
+  --surface-2: #e6e3da;   /* raised card, input bg */
+  --surface-3: #d8d4c7;   /* hover wash, hairline gridline */
 
   /* Ink */
   --ink-primary: #16211f;
@@ -38,11 +38,16 @@
   --border-hairline: rgba(60, 84, 79, 0.14);
   --border-strong: rgba(60, 84, 79, 0.3);
 
-  /* Brand accent — the darkest of the four requested colors, the only one
-     with enough contrast against the light surfaces to work as a button/
-     active-state fill. */
-  --accent: #64868e;
-  --accent-ink: #f6fbf4;
+  /* Brand accent — muted ochre. Reserved for urgent/active states ONLY
+     (escalation timers, primary CTAs mid-flow) — never decoration. */
+  --accent: #c98a2e;
+  --accent-ink: #16130a;
+
+  /* Additional semantic tones for the ring/badge motif */
+  --signal-safe: #2f7d5c;
+  --signal-risk: #b4432e;
+  --steel: #8b8f94;
+  --iron: #23262b;
 
   /* Status palette — fixed, never themed, never reused for series identity */
   --status-good: #2f8f4e;
@@ -103,8 +108,12 @@
   --ink-on-accent: #16130a;
   --border-hairline: rgba(255, 255, 255, 0.1);
   --border-strong: rgba(255, 255, 255, 0.18);
-  --accent: #c98500;
+  --accent: #c98a2e;
   --accent-ink: #16130a;
+  --signal-safe: #3fae7c;
+  --signal-risk: #e66767;
+  --steel: #898781;
+  --iron: #f0efe9;
   --status-good: #0ca30c;
   --status-warning: #fab219;
   --status-serious: #ec835a;

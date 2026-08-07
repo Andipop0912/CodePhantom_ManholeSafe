@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { api, getRole } from '../api';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
+import { toPlainErrorMessage } from '../utils/errorMessages';
 
 // Landing page for the URL printed inside the QR itself
 // (https://<domain>/scan/<qr_token>), reached when a camera app's "open
@@ -25,7 +26,7 @@ export default function ScanResolve() {
         const res = await api.resolveScan(qr_token);
         if (!cancelled) setManhole(res);
       } catch (err) {
-        if (!cancelled) setError(err.status === 404 ? 'Unrecognized code.' : err.message);
+        if (!cancelled) setError(err.status === 404 ? 'Unrecognized code.' : toPlainErrorMessage(err.message));
       } finally {
         if (!cancelled) setLoading(false);
       }

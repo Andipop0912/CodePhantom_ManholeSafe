@@ -56,11 +56,38 @@ with hundreds of manholes never renders all of them at once. Bulk label export r
 the active ward filter (`?ward=`), so "print just this ward's labels" is a first-class
 action, not all-or-nothing.
 
+**Worker SOS** — a self-service distress link, independent of the timer-driven
+escalation ladder. Generated at permit-**open** time (`PermitEntry.sos_token`, same
+`crypto.randomBytes(32)` pattern as every other token on this model) and appended to the
+entry SMS as a second, plain-English sentence. Tapping it (`GET /api/public/sos/:token`,
+no login) immediately fires the existing L1 supervisor-alert SMS — reusing the exact
+same function the timer job uses, not a duplicate — and flips the permit straight to
+`escalated`, skipping the normal L1 timer wait entirely. The token is deliberately
+reusable (not single-use like `worker_confirm_token`): a repeat or accidental tap
+re-flags (`worker_flagged_at` updates) but does not re-send the SMS a second time, so
+there's no spam risk from someone tapping it more than once. Surfaced on both the admin
+ledger and the permit detail view with a distinct 🚩 icon and explainer text, so "worker
+asked for help" reads differently from "timer expired," even though both leave the
+permit `escalated`. See [Worker SOS](#worker-sos) under Core safety flow.
+
 **Admin/Supervisor/Worker UX pass** — plain-language status badges with icons (never
-color alone), one-click filter reset, inline reasons on `unconfirmed`/`escalated` rows;
-larger tap targets and a persistent step indicator on the supervisor's one-handed,
-on-site flow; the worker's "I'm safe" button sized to dominate its page; inline
-field-level validation on the contractor's supervisor form.
+color alone), one-click filter reset, inline reasons on `unconfirmed`/`escalated`/
+`never_entered` rows; larger tap targets and a persistent step indicator on the
+supervisor's one-handed, on-site flow; the worker's "I'm safe" button sized to dominate
+its page; inline field-level validation on the contractor's supervisor form.
+
+**Ring-motif status badges + a concrete/ochre redesign pass.** The design tokens moved
+to a concrete-white surface (`#F2F0EA`) with a muted-ochre accent (`#C98A2E`) reserved
+strictly for urgent/active states — supervisor countdowns, primary CTAs mid-flow — never
+used as decoration. `StatusBadge.jsx` (admin ledger/table) now renders a small filled
+ring next to its icon+label, the same motif as the supervisor's countdown ring, so a
+row's status is scannable as "how far through its lifecycle" at a glance across a dense
+table — never a color-only signal, icon and text label still ride alongside it. The
+supervisor's active-permit screen replaced its raw MM:SS text countdown with that same
+`TimerRing` component, captioned in plain language ("until supervisor alert") instead of
+technical jargon. The contractor dashboard deliberately opted **out** of the ring motif
+and urgency colors — it shows a plain text status label — since that surface is meant to
+read as the calmest one in the app, a roster to check, not an incident board.
 
 **SMS is mock by default.** `MOCK_SMS=true`/`SMS_PROVIDER=mock` in `.env` — switch to a
 real provider only for an actual rehearsal/demo, and switch back after. The Jest suite
@@ -100,11 +127,12 @@ since those go to roles that operate the system, not the worker. Fast2SMS's
 `unicode`) rather than hardcoded, so the translated text actually renders correctly on
 the wire instead of being mis-encoded.
 
-**Test coverage** — 45 backend tests across 12 Jest suites (state machine, PPE
+**Test coverage** — 46 backend tests across 13 Jest suites (state machine, PPE
 confidence semantics, entry/exit independence, resolve audit, safety-rule guards,
 per-work-order timer, work order claim model including a real concurrent-request race
-test, never-entered detection, contractor compliance score, city scoping) + 11 PPE
-golden-image pytest tests against the real local model.
+test, never-entered detection, contractor compliance score, city scoping, worker SOS
+bypassing the normal escalation timer) + 11 PPE golden-image pytest tests against the
+real local model.
 
 ---
 
@@ -132,7 +160,7 @@ npm run dev               # :3000, opens in browser
 
 **Test everything locally first:**
 ```bash
-cd backend && npm test                                        # 45 passing (12 suites) — always mock SMS, regardless of .env
+cd backend && npm test                                        # 46 passing (13 suites) — always mock SMS, regardless of .env
 cd ppe-service && ./venv/Scripts/python.exe -m pytest tests/ -v   # 11 passing
 ```
 
@@ -231,14 +259,17 @@ management library (plain `useState`/`useEffect`, data fetched per-page).
 **Design tokens** (`frontend/src/styles/tokens.css`) are the single source of truth for
 color across every page — every component reads CSS custom properties
 (`var(--surface-0)`, `var(--accent)`, etc.), never a hardcoded hex, so retheming the
-whole app is a one-file change. The current default palette: `#F3FBF1` (page) →
-`#D1E4D1` (hover/hairline) → `#98B4A6` (sequential mid-tone) → `#64868E` (brand accent —
-buttons, active nav, focus rings). Status colors (good/warning/serious/critical) and
-chart series are deliberately kept out of this palette and fixed separately — they're
-safety signals and data identity, not brand decoration, and shouldn't shift with a
-theme change. The previous all-dark palette is preserved as an opt-in
-`[data-theme='dark']` block in the same file, unused by default but ready if a toggle is
-added later.
+whole app is a one-file change. The current default palette is concrete/ochre: page
+surface `#F2F0EA` → hover/hairline `#D8D4C7` → raised card `#E6E3DA`, with `#C98A2E`
+(muted ochre) as the brand accent — reserved **strictly for urgent/active states**
+(the supervisor's escalation-countdown ring, a primary CTA mid-flow), never used as
+plain decoration. `--signal-safe`/`--signal-risk`/`--steel`/`--iron` are additional
+semantic tones layered on top for the ring/badge motif. Status colors
+(good/warning/serious/critical) and chart series are deliberately kept out of this
+palette and fixed separately — they're safety signals and data identity, not brand
+decoration, and shouldn't shift with a theme change. The previous all-dark palette is
+preserved as an opt-in `[data-theme='dark']` block in the same file (accent updated to
+match), unused by default but ready if a toggle is added later.
 
 ### PPE service — `ppe-service/`
 
@@ -301,6 +332,9 @@ Eight tables (SQLite via Prisma), defined in `backend/prisma/schema.prisma`:
   - Escalation acknowledgement: two independent token pairs,
     `l1_ack_token`/`l1_ack_used`/`l1_acked_by`/`l1_acked_at` and the matching `l2_*`
     set — see [Escalation acknowledgement](#escalation-acknowledgement) under Security model
+  - Worker SOS: `sos_token` (generated at open time, reusable for the permit's whole
+    `in_progress` duration — not single-use), `worker_flagged`, `worker_flagged_at` —
+    see [Worker SOS](#worker-sos) under Core safety flow
   - Status lifecycle: `in_progress → pending_confirmation → unconfirmed | escalated → closed`
 - **SmsLog** — one row per SMS actually attempted, with delivery status. Every
   escalation and confirmation SMS is logged here — this table is also how the
@@ -455,6 +489,41 @@ foreign key.
    permit, live countdown timers, GPS/PPE risk badges, and four charts summarizing
    status breakdown, GPS risk, close-time trend, and per-contractor risk — all computed
    from data already in memory, no extra requests.
+
+### Worker SOS
+
+Independent of the step-by-step flow above — a self-service escape hatch for the
+worker, not something a supervisor triggers.
+
+- `PermitEntry.sos_token` is generated at **permit-open** time (step 2 above), not exit,
+  since the worker needs it available for the entire time they're actually in the
+  manhole. Same `crypto.randomBytes(32).toString('hex')` pattern as every other token on
+  this model.
+- The entry SMS the worker receives in step 2 carries a second sentence appended to the
+  Hindi duty-of-care message: `Having a problem? Tap here: <app>/sos/<sos_token>` — the
+  link itself stays untranslated, same as a manhole ID, since a URL isn't
+  language-dependent content.
+- Tapping it (`WorkerSos.jsx`, `/sos/:token`, no login, same one-big-button style as
+  `WorkerConfirm.jsx`) hits `GET /api/public/sos/:token`, which:
+  - Sets `worker_flagged = true` and `worker_flagged_at = now` on the permit.
+  - Immediately calls the **same** `sendL1EscalationSms` function the timer job's own
+    L1 step uses (extracted out of `timerJob.js` specifically so there's one code path,
+    not two that could drift) — texting the claiming supervisor right away rather than
+    waiting for the normal L1 window to elapse.
+  - Sets permit status straight to `escalated`, skipping the timer-driven ladder
+    entirely for this permit — the normal cron loop only polls
+    `in_progress`/`pending_confirmation`/`unconfirmed` permits, so once SOS has flipped
+    status to `escalated` there's no risk of a duplicate L1/L2 firing later.
+- **Reusable, not single-use** (unlike `worker_confirm_token`): there's no `_used`
+  boolean. A second or accidental tap re-flags (`worker_flagged_at` updates to the new
+  tap time) but does not re-send the supervisor SMS — that send is guarded by checking
+  whether the permit is already `escalated` — so repeat taps can't spam the supervisor.
+- Surfaced on the admin ledger (a 🚩 icon next to the status badge, distinct from the
+  existing escalation-acknowledgement dot) and the permit detail view (a header badge
+  plus a timeline row with the exact tap time), and the `StatusExplainer` text under an
+  `escalated` row reads differently depending on whether `worker_flagged` is true —
+  "the worker tapped Get Help Now themself" vs. "entry ran past the safety time limit" —
+  so an admin can tell the two apart without opening the row.
 
 ---
 
@@ -864,6 +933,7 @@ required; "public" means no auth header needed (still rate-limited where noted).
 | `GET /permit/confirm/:token` | public | Read-only preview before confirming |
 | `POST /permit/confirm/:token` | public | "I'm Safe" — closes the permit, unlocks payment |
 | `POST /escalation/:level/ack/:token` | public | Acknowledge an L1 or L2 escalation SMS — records who/when, never changes permit status |
+| `GET /sos/:token` | public | Worker SOS — flags the permit, immediately fires the L1 supervisor SMS, sets status to `escalated`. Reusable, not single-use — see [Worker SOS](#worker-sos) |
 
 ### QR scan — `/api/scan` (rate-limited, 60 req / 15 min)
 | Method & path | Role | Purpose |
@@ -931,15 +1001,20 @@ anywhere in the app — every account is seeded or created by an admin/contracto
   - The permit table itself: filterable by status, ward, contractor, and manhole ID
     (all combinable), paginated, auto-refreshing every 15s, with a one-click "Reset
     filters" button that only appears once a filter is actually active. Status shows as
-    a plain-language badge (icon + label + color, never color alone — see
-    `StatusBadge.jsx`) with a one-line inline explainer under `unconfirmed`/`escalated`
-    rows so an admin doesn't have to open the detail view just to learn why a row is in
-    that state. The "Claimed by" column shows the claiming supervisor's name, or
-    "Unclaimed" — see [Work order claim model](#work-order-claim-model).
+    a small ring-badge (icon + label + color + a filled progress ring, never color
+    alone — see `StatusBadge.jsx`) with a one-line inline explainer under
+    `unconfirmed`/`escalated`/`never_entered` rows so an admin doesn't have to open the
+    detail view just to learn why a row is in that state. A row where the worker tapped
+    the SOS link shows a distinct 🚩 icon alongside the status badge, and its explainer
+    text reads "the worker tapped Get Help Now themself" rather than the generic
+    timer-expired explanation — see [Worker SOS](#worker-sos). The "Claimed by" column
+    shows the claiming supervisor's name, or "Unclaimed" — see
+    [Work order claim model](#work-order-claim-model).
   - Clicking a row opens the **permit detail slide-over** (`PermitDetail.jsx`): full
-    timeline, GPS readout (entry/exit/worker-confirm coordinates and mismatch
-    distances), PPE detection result with per-class confidence, embedded photos, full
-    SMS history, escalation-acknowledgement status, "Claimed by: [name] at [time]" (or
+    timeline (including a "Worker SOS" row when the worker flagged themself), GPS
+    readout (entry/exit/worker-confirm coordinates and mismatch distances), PPE
+    detection result with per-class confidence, embedded photos, full SMS history,
+    escalation-acknowledgement status, "Claimed by: [name] at [time]" (or
     "Unclaimed — awaiting a supervisor"), the manual-resolve form for stuck permits, and
     an **Export PDF** button.
 - **Create work order** (`AdminWorkOrderCreate.jsx`, `/admin/work-orders/new`) — ward →
@@ -986,16 +1061,20 @@ message, since the flow needs a real camera and GPS)
     (`utils/errorMessages.js`) before being shown, rather than a raw backend or fetch
     error.
   - A live countdown to the real, server-computed L1 escalation deadline (see
-    [Per-work-order escalation timer](#per-work-order-escalation-timer)), labeled
-    "· job-specific timer" when the work order has its own `estimated_end_time` driving
-    it, so the countdown doesn't look like a generic one-size-fits-all timer.
+    [Per-work-order escalation timer](#per-work-order-escalation-timer)), rendered as a
+    filled ring (`TimerRing`, same motif used for the admin ledger's status badges)
+    with a big centered MM:SS and a plain-language caption — "until supervisor alert,"
+    labeled "· job-specific timer" when the work order has its own `estimated_end_time`
+    driving it — rather than a raw countdown number with no context.
 
 ### Contractor (`/contractor/*`, desktop)
 `ContractorDashboard.jsx` — own profile, supervisor roster management (add / edit /
 deactivate, with inline field-level validation on the add/edit form — a field-level
 message on blur, not a rejected-submit banner with no context), and a read-only list of
 the contractor's own work orders showing "Claimed by: [name]" or "Unclaimed — awaiting a
-supervisor."
+supervisor." Deliberately the calmest surface in the app — plain text status labels, no
+ring motif, no urgency colors — since a contractor is checking a roster, not triaging
+incidents.
 
 ### Public, no-login pages
 - **Worker confirmation** (`/confirm/:token`, `WorkerConfirm.jsx`) — opened from the exit
@@ -1013,6 +1092,12 @@ supervisor."
   a single-purpose page that POSTs to the ack endpoint on load and shows the result; see
   [Escalation acknowledgement](#escalation-acknowledgement) for what tapping it does and
   doesn't do.
+- **Worker SOS** (`/sos/:token`, `WorkerSos.jsx`) — reached from the second link in the
+  entry SMS. Same one-fact, one-big-button style as `WorkerConfirm.jsx`, but
+  tap-to-act rather than fire-on-load: an accidental page open (a link preview, a
+  browser prefetch) must not itself trigger an escalation, only a real tap does. Shows
+  "Alert sent to your supervisor" on success, and re-tapping re-sends the alert
+  (harmlessly — see [Worker SOS](#worker-sos)) rather than erroring.
 
 ---
 
@@ -1047,7 +1132,7 @@ venv\Scripts\uvicorn main:app --port 8000
 ### Tests
 ```bash
 cd backend
-npm test              # jest + supertest, 12 suites / 45 tests — always mock SMS, regardless of .env
+npm test              # jest + supertest, 13 suites / 46 tests — always mock SMS, regardless of .env
 
 cd ppe-service
 venv\Scripts\pip install -r requirements.txt   # adds pytest + httpx, test-only
@@ -1103,6 +1188,11 @@ Backend suites (`backend/tests/`):
   permit later manually closed still counts as escalated, not clean.
 - `cityScope.test.js` — a manhole's `city_id` persists as Mumbai's id and is queryable
   via `?city_id`, including that a nonexistent city_id correctly excludes it.
+- `workerSos.test.js` — tapping the SOS link immediately escalates and sends the L1
+  supervisor SMS, bypassing the normal timer window entirely (asserted directly: the
+  permit is only moments old, nowhere near the L1 threshold, when SOS still fires); and
+  that a second tap re-flags (`worker_flagged_at` updates) without re-sending the
+  supervisor SMS a second time.
 
 PPE service suite (`ppe-service/tests/test_golden_images.py`) is new — nothing existed
 there before. **Known limitation, documented in `ppe-service/tests/README.md`:** the 5
@@ -1260,7 +1350,7 @@ genuinely unclaimed, to demonstrate what "available to claim" looks like.
   will simply flow onto more pages via pdfkit's automatic pagination — untested at
   scale, but not expected to be a real problem given how few SMS types exist per
   permit.
-- **The frontend has no automated test coverage.** All 45 backend Jest tests + 11 PPE
+- **The frontend has no automated test coverage.** All 46 backend Jest tests + 11 PPE
   golden-image tests exercise backend logic and the real model; every frontend page and
   flow (including the claim-model UI, the PDF export button, and the escalation-ack
   page) is verified manually only. Every feature pass on this project so far has been
