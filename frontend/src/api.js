@@ -178,6 +178,7 @@ export const api = {
     request(`/public/permit/confirm/${token}`, { method: 'POST', auth: false, body: coords || {} }),
   acknowledgeEscalation: (level, token) =>
     request(`/public/escalation/${level}/ack/${token}`, { method: 'POST', auth: false }),
+  triggerSos: (token) => request(`/public/sos/${token}`, { method: 'GET', auth: false }),
 };
 
 export { API_URL };

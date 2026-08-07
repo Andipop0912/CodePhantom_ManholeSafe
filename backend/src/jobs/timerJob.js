@@ -51,6 +51,25 @@ const mapsLink = (manhole) =>
     ? `https://maps.google.com/?q=${manhole.lat},${manhole.lng}`
     : null;
 
+// Sends the L1 (supervisor) escalation SMS and records its ack token — the
+// one action both the normal timer-driven escalation ladder below AND the
+// worker's SOS link (publicService.triggerSos) need to trigger, so this is
+// the single place that builds it rather than two copies that could drift.
+// Requires `permit.workOrder.claimedBy` and `.manhole` to already be loaded.
+const sendL1EscalationSms = async (permit) => {
+  const l1AckToken = crypto.randomBytes(32).toString('hex');
+  await smsService.sendSMS(permit.id, permit.workOrder.claimedBy.phone, 'escalation_supervisor', {
+    emergency_contact_phone: permit.emergency_contact_phone,
+    worker_phone: permit.worker_phone,
+    manhole_id: permit.workOrder.manhole.qr_code_id,
+    ack_link: `${frontendUrl()}/escalation-ack/l1/${l1AckToken}`,
+  });
+  await prisma.permitEntry.update({
+    where: { id: permit.id },
+    data: { l1_ack_token: l1AckToken },
+  });
+};
+
 // Flags work orders nobody ever scanned in for. Distinct from the escalation
 // ladder below, which only ever runs against permits that already exist — a
 // work order with no PermitEntry at all is a different failure mode (no one
@@ -242,17 +261,7 @@ const startBackgroundJobs = () => {
           const l1Deadline = getEffectiveL1Deadline(permit.entry_time, permit.workOrder.estimated_end_time);
           if (l1Deadline && now.getTime() > l1Deadline.getTime()) {
             logger.info(`Escalating Permit ${permit.id} to Level 1 (Supervisor)`);
-            const l1AckToken = crypto.randomBytes(32).toString('hex');
-            await smsService.sendSMS(permit.id, permit.workOrder.claimedBy.phone, 'escalation_supervisor', {
-              emergency_contact_phone: permit.emergency_contact_phone,
-              worker_phone: permit.worker_phone,
-              manhole_id: permit.workOrder.manhole.qr_code_id,
-              ack_link: `${frontendUrl()}/escalation-ack/l1/${l1AckToken}`,
-            });
-            await prisma.permitEntry.update({
-              where: { id: permit.id },
-              data: { l1_ack_token: l1AckToken },
-            });
+            await sendL1EscalationSms(permit);
           }
         }
       }
@@ -265,4 +274,5 @@ const startBackgroundJobs = () => {
 module.exports = {
   startBackgroundJobs,
   detectNeverEntered,
+  sendL1EscalationSms,
 };

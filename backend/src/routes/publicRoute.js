@@ -18,4 +18,8 @@ router.post('/permit/confirm/:token', confirmLimiter, publicController.confirmPe
 // escalation tier's SMS the tapped link came from.
 router.post('/escalation/:level/ack/:token', confirmLimiter, publicController.acknowledgeEscalation);
 
+// Worker SOS — tapped straight from the entry SMS, no login. Same rate
+// limiter as every other public token-action route.
+router.get('/sos/:token', confirmLimiter, publicController.triggerSos);
+
 module.exports = router;

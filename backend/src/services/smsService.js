@@ -16,7 +16,14 @@ const sendSMS = async (permit_entry_id, phone, message_type, context) => {
       // confirmation link are still interpolated at the same position,
       // untranslated (an id and a URL aren't language-dependent content).
       case 'entry':
-        messageBody = `कर्तव्य सूचना: आपने मैनहोल ${context.manhole_id} में प्रवेश किया है। सुरक्षित रहें।`;
+        // sos_link is appended as a second, plain-language sentence rather
+        // than folded into the Hindi duty-of-care line above — the SOS
+        // action itself (tap here if you have a problem) needs to be
+        // unambiguous to a worker skimming the message, and the exact
+        // English wording is what's specified for this link. The link
+        // itself is untranslated for the same reason as the manhole id: a
+        // URL isn't language-dependent content.
+        messageBody = `कर्तव्य सूचना: आपने मैनहोल ${context.manhole_id} में प्रवेश किया है। सुरक्षित रहें।${context.sos_link ? ` Having a problem? Tap here: ${context.sos_link}` : ''}`;
         break;
       case 'exit':
         messageBody = `कृपया इस लिंक का उपयोग करके मैनहोल ${context.manhole_id} से अपनी निकासी की पुष्टि करें: ${context.link}`;

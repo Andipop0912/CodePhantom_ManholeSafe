@@ -174,6 +174,13 @@ const openPermit = async (supervisorId, body, file) => {
   // only: a failed or negative detection is recorded, never blocks opening.
   const ppeResult = await ppeDetectionService.detectPpe(file.path);
 
+  // Generated at open time, not exit — the worker needs an SOS link the
+  // whole time they're actually in the manhole, which is the entry SMS, not
+  // the exit one. Same crypto.randomBytes(32) pattern as worker_confirm_token,
+  // but this one is deliberately reusable for the permit's whole in_progress
+  // duration rather than single-use — see the schema comment on sos_token.
+  const sosToken = crypto.randomBytes(32).toString('hex');
+
   const permitEntry = await prisma.$transaction(async (tx) => {
     await tx.workOrder.update({
       where: { id: workOrder.id },
@@ -195,13 +202,18 @@ const openPermit = async (supervisorId, body, file) => {
         ppe_max_confidence: ppeResult.ppe_max_confidence,
         ppe_detection_result: ppeResult.ppe_detection_result ? JSON.stringify(ppeResult.ppe_detection_result) : null,
         status: 'in_progress',
+        sos_token: sosToken,
       },
     });
 
     return permit;
   });
 
-  await smsService.sendSMS(permitEntry.id, worker_phone, 'entry', { manhole_id: workOrder.manhole.qr_code_id });
+  const frontendUrlBase = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/['"]/g, '');
+  await smsService.sendSMS(permitEntry.id, worker_phone, 'entry', {
+    manhole_id: workOrder.manhole.qr_code_id,
+    sos_link: `${frontendUrlBase}/sos/${sosToken}`,
+  });
 
   return {
     success: true,
@@ -500,6 +512,11 @@ const getPermitByWorkOrder = async (workOrderId) => {
     l2_ack_used: permitEntry.l2_ack_used,
     l2_acked_by: permitEntry.l2_acked_by,
     l2_acked_at: permitEntry.l2_acked_at,
+    // Worker-initiated distress, distinct from a timer-driven escalation —
+    // both can leave status 'escalated', but the admin UI badges this
+    // separately so "worker asked for help" doesn't read as "timer expired."
+    worker_flagged: permitEntry.worker_flagged,
+    worker_flagged_at: permitEntry.worker_flagged_at,
     sms_logs: permitEntry.smsLogs.map((s) => ({
       id: s.id,
       message_type: s.message_type,

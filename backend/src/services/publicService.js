@@ -1,4 +1,5 @@
 const prisma = require('../config/db');
+const timerJob = require('../jobs/timerJob');
 
 // Looks up a PermitEntry by its stored worker_confirm_token. Deliberately
 // does not distinguish "token doesn't exist" from "token exists but is
@@ -174,8 +175,71 @@ const acknowledgeEscalation = async (level, token) => {
   };
 };
 
+// Worker self-service distress link — the worker's own "something's wrong"
+// button, independent of the timer-driven escalation ladder in timerJob.js.
+// Deliberately NOT single-use like worker_confirm_token (see the schema
+// comment on sos_token): the token stays valid for the permit's whole
+// in_progress duration, and a repeat/accidental tap re-flags rather than
+// erroring — the one thing that must never happen twice is the actual
+// notification, which is guarded below by checking whether the permit is
+// already escalated.
+const triggerSos = async (token) => {
+  if (!token || typeof token !== 'string') {
+    throw new Error('Invalid SOS link.');
+  }
+
+  const permitEntry = await prisma.permitEntry.findUnique({
+    where: { sos_token: token },
+    include: { workOrder: { include: { manhole: true, claimedBy: true } } },
+  });
+
+  if (!permitEntry) {
+    // Same deliberately-generic message as findPermitByToken above — don't
+    // give an attacker a way to distinguish malformed from merely-unknown.
+    throw new Error('Invalid SOS link.');
+  }
+
+  // Meaningful only while the worker could still plausibly be down there.
+  // 'escalated' is included as a valid state (not just 'in_progress') so a
+  // repeat tap after the first SOS — or after the normal timer ladder beat
+  // the worker to escalating — still succeeds instead of erroring. Anything
+  // past that (exited, confirmed, closed) means SOS no longer applies.
+  if (!['in_progress', 'escalated'].includes(permitEntry.status)) {
+    throw new Error('This permit is no longer active — SOS no longer applies.');
+  }
+
+  const now = new Date();
+  const alreadyEscalated = permitEntry.status === 'escalated';
+
+  await prisma.permitEntry.update({
+    where: { id: permitEntry.id },
+    data: { worker_flagged: true, worker_flagged_at: now },
+  });
+
+  // The actual notification + status flip happens exactly once. A repeat tap
+  // updates worker_flagged_at above (so admins can see "flagged again, most
+  // recently at...") but does not re-send the supervisor SMS or re-fire an
+  // escalation that's already live — matching how every other escalation
+  // path in this app treats "already escalated" as a stable end state, not
+  // something to repeat on every poll/tap.
+  if (!alreadyEscalated) {
+    await timerJob.sendL1EscalationSms(permitEntry);
+    await prisma.permitEntry.update({
+      where: { id: permitEntry.id },
+      data: { status: 'escalated' },
+    });
+  }
+
+  return {
+    success: true,
+    message: 'Alert sent to your supervisor.',
+    data: { permit_id: permitEntry.id, flagged_at: now },
+  };
+};
+
 module.exports = {
   confirmPermit,
   getPermitPreview,
   acknowledgeEscalation,
+  triggerSos,
 };

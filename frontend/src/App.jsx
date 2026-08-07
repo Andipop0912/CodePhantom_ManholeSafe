@@ -10,6 +10,7 @@ import SupervisorPermitFlow from './pages/SupervisorPermitFlow';
 import ContractorLayout from './pages/ContractorLayout';
 import ContractorDashboard from './pages/ContractorDashboard';
 import WorkerConfirm from './pages/WorkerConfirm';
+import WorkerSos from './pages/WorkerSos';
 import ScanResolve from './pages/ScanResolve';
 import EscalationAck from './pages/EscalationAck';
 import { getRole } from './api';
@@ -26,6 +27,7 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/confirm/:token" element={<WorkerConfirm />} />
+      <Route path="/sos/:token" element={<WorkerSos />} />
       <Route path="/scan/:qr_token" element={<ScanResolve />} />
       <Route path="/escalation-ack/:level/:token" element={<EscalationAck />} />
 

@@ -56,8 +56,25 @@ const acknowledgeEscalation = async (req, res, next) => {
   }
 };
 
+const triggerSos = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const result = await publicService.triggerSos(token);
+    res.json(result);
+  } catch (error) {
+    if (error.message.includes('Invalid SOS link')) {
+      res.status(401).json({ message: error.message });
+    } else if (error.message.includes('no longer active')) {
+      res.status(409).json({ message: error.message });
+    } else {
+      res.status(400).json({ message: error.message });
+    }
+  }
+};
+
 module.exports = {
   confirmPermit,
   getPermitPreview,
   acknowledgeEscalation,
+  triggerSos,
 };

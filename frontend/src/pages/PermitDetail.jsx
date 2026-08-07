@@ -127,6 +127,16 @@ export default function PermitDetail({ workOrder, onClose, onChanged }) {
             </div>
             <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <StatusBadge status={displayStatus} />
+              {/* Distinct from the escalated status itself — a worker-initiated
+                  SOS and a timer-driven escalation can both leave status
+                  'escalated', and this is specifically here so that
+                  distinction survives into the detail view too, not just the
+                  ledger row (see WorkerFlaggedIcon in AdminLedger.jsx). */}
+              {permit?.worker_flagged && (
+                <span style={{ color: 'var(--status-critical)', fontSize: 12.5, fontWeight: 600 }}>
+                  🚩 Worker asked for help
+                </span>
+              )}
               {permit?.location_missing && (
                 <span style={{ color: 'var(--status-warning)', fontSize: 12.5, fontWeight: 600 }}>⚠ GPS missing</span>
               )}
@@ -238,6 +248,13 @@ export default function PermitDetail({ workOrder, onClose, onChanged }) {
                       )}
                     </span>
                   }
+                  mono
+                />
+              )}
+              {permit.worker_flagged && (
+                <Row
+                  label="Worker SOS"
+                  value={<span style={{ color: 'var(--status-critical)', fontWeight: 600 }}>{fmt(permit.worker_flagged_at)}</span>}
                   mono
                 />
               )}

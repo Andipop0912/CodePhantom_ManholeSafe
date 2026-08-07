@@ -335,6 +335,7 @@ export default function AdminLedger() {
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                               <StatusBadge status={liveStatus} />
                               <EscalationAckDot permit={permit} />
+                              <WorkerFlaggedIcon permit={permit} />
                             </div>
                             <StatusExplainer status={liveStatus} permit={permit} />
                           </div>
@@ -467,7 +468,15 @@ function StatusExplainer({ status, permit }) {
   }
   if (status === 'escalated') {
     const tier = permit?.l2_ack_used || permit?.status === 'escalated' ? 'supervisor and nodal officer' : 'supervisor';
-    return (
+    // Two genuinely different reasons a permit ends up 'escalated' — a
+    // worker tapping SOS is not "the timer ran out", and telling those apart
+    // is the whole point of tracking worker_flagged at all (see
+    // WorkerFlaggedIcon below and publicService.triggerSos).
+    return permit?.worker_flagged ? (
+      <div style={explainerStyle}>
+        The worker tapped "Get Help Now" themself — {tier} {permit?.emergency_contact_phone ? 'and the worker\'s emergency contact ' : ''}have been alerted.
+      </div>
+    ) : (
       <div style={explainerStyle}>
         Entry ran past the safety time limit — {tier} {permit?.emergency_contact_phone ? 'and the worker\'s emergency contact ' : ''}have been alerted.
       </div>
@@ -511,6 +520,26 @@ function EscalationAckDot({ permit }) {
         flexShrink: 0,
       }}
     />
+  );
+}
+
+// A red flag icon, distinct from EscalationAckDot's dot — worker_flagged is
+// a different fact from "an escalation SMS went out": both can be true at
+// once (SOS *causes* an L1 SMS, see publicService.triggerSos), but a
+// timer-driven escalation can happen with worker_flagged staying false
+// forever, and this icon exists specifically so an admin scanning the table
+// can tell "worker asked for help" apart from "timer expired" without
+// opening the row.
+function WorkerFlaggedIcon({ permit }) {
+  if (!permit?.worker_flagged) return null;
+  const label = permit.worker_flagged_at
+    ? `Worker tapped "Get Help Now" at ${new Date(permit.worker_flagged_at).toLocaleString()}`
+    : 'Worker tapped "Get Help Now"';
+
+  return (
+    <span title={label} style={{ color: 'var(--status-critical)', fontSize: 13, lineHeight: 1, flexShrink: 0 }}>
+      🚩
+    </span>
   );
 }
 
