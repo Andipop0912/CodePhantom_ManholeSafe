@@ -1,10 +1,11 @@
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
+const { UPLOADS_DIR } = require('../config/paths');
 
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    cb(null, path.join(__dirname, '../../uploads'));
+    cb(null, UPLOADS_DIR);
   },
   filename: function (req, file, cb) {
     const ext = path.extname(file.originalname);

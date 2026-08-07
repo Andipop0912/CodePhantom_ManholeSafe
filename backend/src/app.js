@@ -3,7 +3,7 @@ const cors = require('cors');
 const { errorHandler } = require('./middlewares/errorHandler');
 const routes = require('./routes');
 const auth = require('./middlewares/auth');
-const path = require('path');
+const { UPLOADS_DIR } = require('./config/paths');
 
 const app = express();
 
@@ -31,7 +31,15 @@ app.use(cors({ origin: corsOrigin }));
 // admin/supervisor users. Previously these were world-readable static files
 // with no access control at all, exposing worker photos and GPS-linked
 // evidence to anyone who guessed/enumerated a filename.
-app.use('/uploads', auth(['admin', 'supervisor']), express.static(path.join(__dirname, '../uploads')));
+app.use('/uploads', auth(['admin', 'supervisor']), express.static(UPLOADS_DIR));
+
+// Unauthenticated, no DB/external calls — deliberately just "is the process
+// up and serving requests", for Render's health check probe (and anything
+// else, e.g. an uptime monitor) to hit without needing credentials. Kept
+// outside /api since it's infrastructure, not an application endpoint.
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
 
 // v1 api routes
 app.use('/api', routes);

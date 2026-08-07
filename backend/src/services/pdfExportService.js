@@ -5,14 +5,13 @@ const PDFDocument = require('pdfkit');
 const prisma = require('../config/db');
 const logger = require('../config/logger');
 const { calculateDistance } = require('../utils/gps');
+const { UPLOADS_DIR, EVIDENCE_DIR } = require('../config/paths');
 
 const LOCATION_THRESHOLD = parseInt(process.env.LOCATION_THRESHOLD_METERS) || 40;
-const UPLOADS_DIR = path.join(__dirname, '../../uploads');
-// Separate from UPLOADS_DIR (which is served, authenticated, at /uploads —
-// see app.js) since evidence packages are deliberately served from their
-// own unauthenticated public route (/api/public/evidence/:token) by
-// unguessable token, not by anyone with an admin/supervisor session.
-const EVIDENCE_DIR = path.join(__dirname, '../../uploads/evidence');
+// EVIDENCE_DIR is separate from UPLOADS_DIR (which is served, authenticated,
+// at /uploads — see app.js) since evidence packages are deliberately served
+// from their own unauthenticated public route (/api/public/evidence/:token)
+// by unguessable token, not by anyone with an admin/supervisor session.
 
 const fmt = (d) => (d ? new Date(d).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'Not recorded');
 const pct = (v) => (v == null ? 'Not recorded' : `${Math.round(v * 100)}%`);

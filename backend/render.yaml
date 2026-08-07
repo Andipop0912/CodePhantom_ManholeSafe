@@ -1,0 +1,83 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+#
+# Deploy: connect this repo on Render and point it at this file (New +
+# Blueprint), or apply it manually via the dashboard using the same values.
+#
+# Plan is "starter", not "free": this app is stateful (SQLite database +
+# uploaded photos + generated evidence PDFs all live on local disk) and
+# needs a persistent disk to survive a restart/redeploy. Render's free web
+# service tier has no persistent-disk option and spins down after 15
+# minutes of inactivity, wiping local disk on every spin-down — unworkable
+# for this app's data, not just inconvenient. If you accept that tradeoff
+# for a short-lived demo, you can still deploy on the free plan by deleting
+# the `disk` block below and leaving DATABASE_URL/UPLOADS_DIR unset (falls
+# back to the in-repo, non-persistent path) — see backend/.env.example.
+services:
+  - type: web
+    name: manholesafe-backend
+    runtime: node
+    plan: starter
+    region: singapore # closest Render region to Mumbai; change if deploying elsewhere
+    buildCommand: npm install && npx prisma generate && npx prisma migrate deploy
+    startCommand: node server.js
+    healthCheckPath: /health
+    disk:
+      name: manholesafe-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Demo-speed escalation timers (2min/1min) vs. real ones (45min/10min)
+      # — see backend/src/config/timers.js. Defaulting to false (real
+      # timers) because that's what "production" means; set to "true" here
+      # instead if this deployment IS meant to be a fast-timer live demo.
+      - key: DEMO_MODE
+        value: false
+      - key: DATABASE_URL
+        value: file:/var/data/prod.db
+      - key: UPLOADS_DIR
+        value: /var/data/uploads
+      # Render-generated at deploy time — never stored in the repo. See
+      # https://render.com/docs/blueprint-spec#generatevalue
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 8h
+      # Points the app at its own public Render URL — used only for the
+      # Digital Evidence Package PDF link in the family-alert SMS (a direct
+      # file download, not an interactive page, so it can't go through
+      # FRONTEND_URL). See backend/src/jobs/timerJob.js.
+      - key: BACKEND_PUBLIC_URL
+        fromService:
+          type: web
+          name: manholesafe-backend
+          property: hostport
+      # --- Must be set manually in the Render dashboard after both this
+      # service and the Vercel frontend are deployed (each needs the
+      # other's real URL, so there's an unavoidable chicken-and-egg first
+      # deploy) ---
+      - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      # --- SMS: leave SMS_PROVIDER unset (or "mock") until real Fast2SMS
+      # credentials are entered below — see backend/.env.example for what
+      # each of these does. Never commit real values; enter them in the
+      # Render dashboard only. ---
+      - key: SMS_PROVIDER
+        value: mock
+      - key: FAST2SMS_API_KEY
+        sync: false
+      - key: FAST2SMS_ROUTE
+        value: q
+      - key: FAST2SMS_SENDER_ID
+        sync: false
+      - key: NODAL_PHONE
+        sync: false
+      # PPE detection is already short-circuited in production regardless
+      # (see server.js/ppeDetectionService.js) — ppe-service (the Python
+      # microservice) is not deployed by this Blueprint. Left pointed at a
+      # local address on purpose; production never calls it.
+      - key: PPE_SERVICE_URL
+        value: http://localhost:8000
