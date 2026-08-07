@@ -19,6 +19,16 @@ const PROD_CONFIRM_WINDOW_SECONDS = 1800;
 const DEMO_L1_BUFFER_MS = 20 * 1000;
 const PROD_L1_BUFFER_MS = 15 * 60 * 1000;
 
+// Hard ceiling on the per-work-order L1 deadline, regardless of how far out
+// estimated_end_time is set (mistyped, or a genuinely multi-hour/multi-day
+// job). Without this, a bad or simply long estimate leaves a worker
+// unmonitored for however long the estimate says, which defeats the point of
+// a safety check-in timer — see getEffectiveL1Deadline. Scaled down in demo
+// mode like every other timer here, and overridable via
+// L1_MAX_MINUTES for a real deployment to tune without a code change.
+const DEMO_L1_MAX_MS = 90 * 1000;
+const PROD_L1_MAX_MS = 60 * 60 * 1000;
+
 const isDemoMode = () => process.env.DEMO_MODE === 'true';
 
 const getL1TimerMs = () => (isDemoMode() ? DEMO_L1_TIMER_MS : PROD_L1_TIMER_MS);
@@ -28,6 +38,12 @@ const getL1BufferMs = () => {
   const minutes = Number(process.env.L1_BUFFER_MINUTES);
   if (Number.isFinite(minutes) && minutes >= 0) return minutes * 60 * 1000;
   return isDemoMode() ? DEMO_L1_BUFFER_MS : PROD_L1_BUFFER_MS;
+};
+
+const getL1MaxMs = () => {
+  const minutes = Number(process.env.L1_MAX_MINUTES);
+  if (Number.isFinite(minutes) && minutes > 0) return minutes * 60 * 1000;
+  return isDemoMode() ? DEMO_L1_MAX_MS : PROD_L1_MAX_MS;
 };
 
 // The single place that decides when a permit's L1 (supervisor) escalation
@@ -43,16 +59,23 @@ const getL1BufferMs = () => {
 // itself, both fall through to the existing global default unchanged. A
 // derived deadline earlier than entry would escalate the permit the instant
 // it opens, which is a data-entry footgun, not a useful signal.
+//
+// The derived deadline is also capped at entry + getL1MaxMs() (60 min in
+// production) — a multi-hour or multi-day estimate must not leave a worker
+// unmonitored for however long the estimate happens to say. The estimate can
+// only ever shorten or leave unchanged how long a worker goes unchecked,
+// never lengthen it past this ceiling.
 const getEffectiveL1Deadline = (entryTime, estimatedEndTime) => {
   if (!entryTime) return null;
   const entryMs = new Date(entryTime).getTime();
+  const capMs = entryMs + getL1MaxMs();
 
   if (estimatedEndTime) {
     const derivedMs = new Date(estimatedEndTime).getTime() + getL1BufferMs();
-    if (derivedMs > entryMs) return new Date(derivedMs);
+    if (derivedMs > entryMs) return new Date(Math.min(derivedMs, capMs));
   }
 
-  return new Date(entryMs + getL1TimerMs());
+  return new Date(Math.min(entryMs + getL1TimerMs(), capMs));
 };
 
 const getConfirmWindowSeconds = () => {
@@ -65,6 +88,7 @@ module.exports = {
   getL1TimerMs,
   getL2TimerMs,
   getL1BufferMs,
+  getL1MaxMs,
   getEffectiveL1Deadline,
   getConfirmWindowSeconds,
 };

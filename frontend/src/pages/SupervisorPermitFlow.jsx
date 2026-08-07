@@ -311,10 +311,17 @@ useEffect(() => {
     }
   }
 
+  // Job-specific timers can be hours out, so this needs an H:MM:SS form once
+  // the minutes would otherwise overflow two digits (e.g. "10303:31") — that
+  // previously broke out of the ring entirely instead of just reading long.
   function formatTime(sec) {
     if (sec === null) return '--:--';
-    const m = Math.floor(sec / 60);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
     const s = sec % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 

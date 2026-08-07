@@ -81,7 +81,21 @@ export default function TimerRing({ elapsedSeconds, thresholdSeconds = 3600, siz
           padding: 4,
         }}
       >
-        <div className="mono" style={{ fontSize: size < 80 ? 11 : size < 140 ? 13 : 22, fontWeight: 700, color, lineHeight: 1.1 }}>
+        <div
+          className="mono"
+          style={{
+            // Base size scales with the ring itself; a long label (e.g. an
+            // "H:MM:SS" readout on a multi-hour job-specific timer) then
+            // shrinks further so it never overflows the ring's own circle.
+            fontSize:
+              (size < 80 ? 11 : size < 140 ? 13 : 22) * (label.length > 7 ? 7 / label.length : 1),
+            fontWeight: 700,
+            color,
+            lineHeight: 1.1,
+            maxWidth: size - 20,
+            whiteSpace: 'nowrap',
+          }}
+        >
           {label}
         </div>
         {sublabel && (
