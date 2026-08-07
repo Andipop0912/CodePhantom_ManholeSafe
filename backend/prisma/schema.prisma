@@ -264,6 +264,19 @@ model PermitEntry {
   l2_acked_by             String?
   l2_acked_at             DateTime?
 
+  // Digital Evidence Package (L2 escalation only) — generated exactly once,
+  // never overwritten, never regenerated. evidence_token is the unguessable
+  // value the public /public/evidence/:token route matches on; it is
+  // deliberately not the same as this row's own numeric id (see
+  // pdfExportService.generateEvidencePackage — "never expose internal
+  // database IDs" in the evidence URL). The atomic guard is a conditional
+  // updateMany (WHERE evidence_token IS NULL), the same claim pattern
+  // WorkOrder.claimed_by_supervisor_id already uses, so two overlapping
+  // timer-job polls racing on the same permit can never both generate (or
+  // clobber) a package.
+  evidence_token          String?   @unique
+  evidence_generated_at   DateTime?
+
   workOrder               WorkOrder @relation(fields: [work_order_id], references: [id])
   resolvedByAdmin         Admin?    @relation(fields: [resolved_by_admin_id], references: [id])
   smsLogs                 SmsLog[]

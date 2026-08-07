@@ -18,4 +18,16 @@ router.post('/permit/confirm/:token', confirmLimiter, publicController.confirmPe
 // escalation tier's SMS the tapped link came from.
 router.post('/escalation/:level/ack/:token', confirmLimiter, publicController.acknowledgeEscalation);
 
+// Digital Evidence Package (L2 escalation) — a family member or emergency
+// responder opens this straight from the family-alert SMS, unauthenticated.
+// A separate, more generous limiter than confirmLimiter: this is a GET a
+// person may reasonably reopen several times (checking back, re-sharing
+// with someone else responding), not a one-shot confirm action.
+const evidenceLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { message: 'Too many evidence report requests from this IP, please try again after 15 minutes' },
+});
+router.get('/evidence/:token', evidenceLimiter, publicController.getEvidencePdf);
+
 module.exports = router;

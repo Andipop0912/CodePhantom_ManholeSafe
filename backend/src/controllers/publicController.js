@@ -1,4 +1,5 @@
 const publicService = require('../services/publicService');
+const pdfExportService = require('../services/pdfExportService');
 
 const confirmPermit = async (req, res, next) => {
   try {
@@ -56,8 +57,35 @@ const acknowledgeEscalation = async (req, res, next) => {
   }
 };
 
+// Unauthenticated by design (same reasoning as confirmPermit/
+// acknowledgeEscalation above — a family member or emergency responder
+// tapping an SMS link has no ManholeSafe login), gated purely by knowing the
+// unguessable evidence_token. A wrong/unknown/not-yet-generated token gets a
+// generic 404 — it deliberately does not distinguish "token never existed"
+// from "wrong token" from "not generated yet", so this endpoint can't be used
+// to probe which permits have escalated to L2.
+const getEvidencePdf = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const evidence = await pdfExportService.resolveEvidenceByToken(token);
+    if (!evidence) {
+      return res.status(404).json({ message: 'Evidence report not found.' });
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    // inline, not attachment: this is opened straight from an SMS link on a
+    // phone, where a forced download is worse UX than the PDF just rendering.
+    res.setHeader('Content-Disposition', 'inline; filename="evidence-of-work.pdf"');
+    res.sendFile(evidence.filePath, (err) => {
+      if (err) next(err);
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   confirmPermit,
   getPermitPreview,
   acknowledgeEscalation,
+  getEvidencePdf,
 };
